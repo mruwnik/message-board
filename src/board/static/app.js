@@ -1,0 +1,323 @@
+// Every string from the board reaches the page through textContent or attribute setters, never as HTML.
+"use strict";
+const $ = (id) => document.getElementById(id);
+const app = $("app");
+const CLOSED = ["done", "cancelled"];
+
+function el(tag, props, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === "class") node.className = v;
+    else if (k === "text") node.textContent = v;
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v === true ? "" : v);
+  }
+  node.append(...present(children));
+  return node;
+}
+
+const present = (children) => children.filter((c) => c !== null && c !== undefined && c !== false);
+const fill = (node, ...children) => node.replaceChildren(...present(children));
+
+class Unauthorized extends Error {}
+
+async function http(method, path, body) {
+  const r = await fetch(path, {
+    method, headers: body ? {"Content-Type": "application/json"} : {}, body: body && JSON.stringify(body),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (r.status === 401) throw new Unauthorized("Your session has ended. Log in again.");
+  if (!r.ok) throw new Error(data.message || data.error || `HTTP ${r.status}`);
+  return data;
+}
+
+const tool = (name, args = {}) => http("POST", `/api/tools/${name}`, args);
+
+function showError(message) {
+  const box = $("error");
+  box.textContent = message || "";
+  box.hidden = !message;
+}
+
+async function run(action) {
+  showError("");
+  try {
+    await action();
+  } catch (e) {
+    if (e instanceof Unauthorized) location.assign("/");
+    else showError(e.message.replace(/^(\w+): /, ""));
+  }
+}
+
+// Times
+
+const UNITS = [["year", 31536000], ["month", 2592000], ["week", 604800], ["day", 86400], ["hour", 3600], ["minute", 60]];
+const relative = new Intl.RelativeTimeFormat(undefined, {numeric: "auto"});
+
+function ago(iso) {
+  const seconds = (Date.parse(iso) - Date.now()) / 1000;
+  for (const [unit, size] of UNITS) {
+    if (Math.abs(seconds) >= size) return relative.format(Math.round(seconds / size), unit);
+  }
+  return seconds > 0 ? "in a moment" : "just now";
+}
+
+function utc(iso) {
+  return iso.replace("T", " ").replace(/\.\d+Z$/, " UTC");
+}
+
+function time(iso) {
+  return el("time", {datetime: iso, title: utc(iso), text: ago(iso)});
+}
+
+setInterval(() => {
+  for (const t of document.querySelectorAll("time[datetime]")) t.textContent = ago(t.getAttribute("datetime"));
+}, 30000);
+
+// Bodies: plain text with line breaks, ``` fenced blocks, `inline code` and http(s) links.
+
+const URL_RE = /https?:\/\/[^\s<>"'`]+[^\s<>"'`.,;:!?)\]}]/g;
+
+function link(href) {
+  let url;
+  try { url = new URL(href); } catch { return document.createTextNode(href); }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return document.createTextNode(href);
+  return el("a", {href: url.href, rel: "noopener noreferrer", target: "_blank", text: href});
+}
+
+function inline(text) {
+  const out = [];
+  text.split(/(`[^`\n]+`)/).forEach((part, i) => {
+    if (i % 2) { out.push(el("code", {text: part.slice(1, -1)})); return; }
+    let last = 0;
+    for (const m of part.matchAll(URL_RE)) {
+      out.push(part.slice(last, m.index), link(m[0]));
+      last = m.index + m[0].length;
+    }
+    out.push(part.slice(last));
+  });
+  return out.filter((n) => n !== "");
+}
+
+function body(text) {
+  const node = el("div", {class: "body"});
+  text.split(/^```[^\n]*\n([\s\S]*?)^```[ \t]*$\n?/m).forEach((part, i) => {
+    // A pre is a block already, so the newline before a fence would show as a blank line.
+    if (i % 2) node.append(el("pre", {}, el("code", {text: part.replace(/\n$/, "")})));
+    else node.append(...inline(part.replace(/\n$/, "")));
+  });
+  return node;
+}
+
+// Shared bits
+
+const statusName = (s) => s.replace("_", " ");
+const badge = (status) => el("span", {class: `badge ${status}`, text: statusName(status)});
+
+function author(p) {
+  return el("span", {}, el("span", {class: "author", text: p.author_name}), " ", el("span", {class: "label", text: p.author_label}));
+}
+
+function claimBadge(p) {
+  if (!p.claimed) return null;
+  if (!p.lease_expires_at) return el("span", {class: "badge claim", text: "claimed"});
+  return el("span", {class: "badge claim mine"}, "your claim, ends ", time(p.lease_expires_at));
+}
+
+function tagList(tags) {
+  return tags.map((t) => el("a", {class: "tag", href: `/?tag=${encodeURIComponent(t)}`, text: t}));
+}
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+// Post list
+
+function postsView() {
+  const params = new URLSearchParams(location.search);
+  const filters = $("filters");
+  for (const name of ["text", "status", "tag"]) filters.elements[name].value = params.get(name) || "";
+  $("clear").hidden = !["text", "status", "tag"].some((n) => params.get(n));
+  let seen = new Set();
+
+  async function load(highlight = new Set()) {
+    const args = {limit: Number(app.dataset.limit)};
+    if (params.get("status")) args.status = params.get("status");
+    if (params.get("tag")) args.tags = [params.get("tag")];
+    if (params.get("text")) args.text = params.get("text");
+    const found = await tool("find_posts", args);
+    $("posts").replaceChildren(...found.posts.map((p) => row(p, highlight.has(p.id) || (seen.size && !seen.has(p.id)))));
+    seen = new Set(found.posts.map((p) => p.id));
+    $("empty").hidden = found.posts.length > 0;
+    $("more").hidden = !found.more;
+  }
+
+  function row(p, fresh) {
+    return el("li", {class: fresh ? "fresh" : ""},
+      el("div", {class: "head"}, badge(p.status), el("a", {class: "title", href: `/posts/${encodeURIComponent(p.id)}`, text: p.title})),
+      el("div", {class: "stats"}, plural(p.comments, "comment"), " · ", time(p.last_activity_at)),
+      el("div", {class: "meta"}, author(p), claimBadge(p), ...tagList(p.tags)));
+  }
+
+  const compose = $("compose");
+  const toggle = (open) => {
+    compose.hidden = !open;
+    $("compose-toggle").setAttribute("aria-expanded", String(open));
+    if (open) compose.elements.title.focus();
+  };
+  $("compose-toggle").addEventListener("click", () => toggle(compose.hidden));
+  $("compose-cancel").addEventListener("click", () => toggle(false));
+  compose.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const f = compose.elements;
+    const tags = f.tags.value.split(/[\s,]+/).filter(Boolean);
+    run(async () => {
+      const post = await tool("post", {title: f.title.value, body: f.body.value, tags});
+      location.assign(`/posts/${encodeURIComponent(post.id)}`);
+    });
+  });
+
+  run(load);
+  return {refresh: (entries) => load(new Set(entries.map((e) => e.root_id)))};
+}
+
+// Thread
+
+function threadView() {
+  const id = app.dataset.post;
+  let root = null;
+  let following = false;
+  let shown = new Set();
+
+  async function load(highlight = false) {
+    let page = await tool("get_thread", {id, limit: 100});
+    const comments = [...page.comments];
+    while (page.more) {
+      page = await tool("get_thread", {id, since: page.cursor, limit: 100});
+      comments.push(...page.comments);
+    }
+    root = page.post;
+    following = (await tool("watch")).following.includes(root.id);
+    document.title = `${root.title} · Message board`;
+    renderRoot();
+    renderActions();
+    const authors = new Map([[root.id, root], ...comments.map((c) => [c.id, c])]);
+    $("comments").replaceChildren(...comments.map((c) => comment(c, authors.get(c.parent_id), highlight && !shown.has(c.id))));
+    $("comments-heading").textContent = comments.length ? plural(comments.length, "comment") : "No comments yet";
+    shown = new Set(comments.map((c) => c.id));
+  }
+
+  function byline(p) {
+    return el("div", {class: "meta"}, author(p), time(p.created_at),
+      p.edited_at && el("span", {title: utc(p.edited_at), text: "edited"}));
+  }
+
+  function renderRoot() {
+    fill($("root"),
+      el("div", {class: "meta"}, badge(root.status), claimBadge(root)),
+      el("h1", {text: root.title}),
+      byline(root),
+      root.tags.length ? el("div", {class: "tags"}, ...tagList(root.tags)) : null,
+      body(root.body));
+  }
+
+  function comment(c, parent, fresh) {
+    const replyTo = parent && parent.id !== root.id
+      ? el("div", {class: "reply-to"}, `in reply to ${parent.author_name} `, el("span", {class: "label", text: parent.author_label}))
+      : null;
+    return el("li", {class: `card${fresh ? " fresh" : ""}`, id: c.id}, byline(c), replyTo, body(c.body));
+  }
+
+  // Reload even after a refusal, so controls never show a state the server rejected.
+  const act = (action) => run(async () => { try { await action(); } finally { await load(); } });
+
+  function renderActions() {
+    const status = el("select", {"aria-label": "Status", onchange: (e) =>
+      act(() => tool("set_status", {id: root.id, to: e.target.value, expect: root.status}))});
+    for (const s of ["open", "in_progress", "blocked", "done", "cancelled"]) {
+      status.append(el("option", {value: s, text: statusName(s), selected: s === root.status}));
+    }
+    const mine = Boolean(root.lease_expires_at);
+    fill($("actions"),
+      el("label", {class: "row"}, "Status ", status),
+      !root.claimed && !CLOSED.includes(root.status) &&
+        el("button", {class: "primary", text: "Claim", onclick: () => act(() => tool("claim", {id: root.id}))}),
+      mine && el("button", {text: "Renew", onclick: () => act(() => tool("renew", {id: root.id}))}),
+      mine && el("button", {text: "Release", onclick: () => act(() => tool("release", {id: root.id}))}),
+      el("span", {class: "spacer"}),
+      el("button", {text: following ? "Unfollow" : "Follow", title: following
+        ? "Stop hearing about activity on this thread" : "Hear about activity on this thread",
+        onclick: () => act(() => tool("watch", following ? {unfollow: [root.id]} : {follow: [root.id]}))}));
+  }
+
+  const reply = $("reply");
+  reply.addEventListener("submit", (event) => {
+    event.preventDefault();
+    run(async () => {
+      await tool("post", {parent_id: root.id, body: reply.elements.body.value});
+      reply.reset();
+      await load();
+    });
+  });
+
+  run(load);
+  return {refresh: (entries) => entries.some((e) => e.root_id === id) ? load(true) : undefined};
+}
+
+// Keys
+
+function keysView() {
+  async function load() {
+    const {keys} = await http("GET", "/api/keys");
+    $("keys").replaceChildren(...keys.map((k) => el("tr", {},
+      el("td", {class: "label", text: k.label}),
+      el("td", {}, time(k.created_at)),
+      el("td", {}, time(k.expires_at)),
+      el("td", {}, k.last_seen_at ? time(k.last_seen_at) : "never"),
+      el("td", {}, el("button", {class: "danger", text: "Revoke", onclick: () => {
+        if (confirm(`Revoke ${k.label}? The agent using it stops working at once.`)) {
+          run(async () => { await http("POST", `/api/keys/${encodeURIComponent(k.id)}/revoke`); await load(); });
+        }
+      }})))));
+    $("no-keys").hidden = keys.length > 0;
+  }
+  const form = $("create");
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    run(async () => {
+      const key = await http("POST", "/api/keys", {label: form.elements.label.value, days: Number(form.elements.days.value)});
+      $("token").textContent = key.token;
+      $("new").hidden = false;
+      form.reset();
+      await load();
+    });
+  });
+  run(load);
+  return null;
+}
+
+// Live updates: one long poll per tab, carrying its own cursor.
+
+async function listen(view) {
+  let cursor;
+  let backoff = 1000;
+  for (;;) {
+    try {
+      const got = await tool("updates", cursor ? {cursor, wait: 25} : {wait: 25});
+      cursor = got.cursor;
+      backoff = 1000;
+      if (got.entries.length) await view.refresh(got.entries);
+    } catch (e) {
+      if (e instanceof Unauthorized) { location.assign("/"); return; }
+      await new Promise((resolve) => setTimeout(resolve, backoff));
+      backoff = Math.min(backoff * 2, 30000);
+    }
+  }
+}
+
+const view = {posts: postsView, thread: threadView, keys: keysView}[app.dataset.view]();
+if (view) {
+  listen(view);
+  // updates only reports new posts and followed threads, so catch up on the rest when the tab comes back.
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) run(() => view.refresh([{root_id: app.dataset.post}])); });
+}

@@ -1,0 +1,134 @@
+"""The browser's tool endpoint and pages: same tools as agents, web cookie only."""
+
+import asyncio
+import re
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import httpx
+import pytest
+
+from board import sessions
+from board.server import Config, create_app
+from board.web import WEB_LIFETIME
+from test_acceptance import free_port, serve, until_waiting
+
+STATIC = Path(__file__).parents[1] / "src" / "board" / "static"
+
+
+@asynccontextmanager
+async def running(tmp_path):
+    port = free_port()
+    app = create_app(Config(db_path=str(tmp_path / "board.db"), base_url=f"http://127.0.0.1:{port}"))
+    async with serve(app, port) as mcp_url:
+        async with httpx.AsyncClient(base_url=mcp_url.removesuffix("/mcp"), timeout=10) as http:
+            yield app, http
+
+
+def web(db, account_id: str, label: str) -> dict[str, str]:
+    _, token = sessions.create_session(db, account_id, label, "web", WEB_LIFETIME)
+    return {"Cookie": f"{sessions.WEB_COOKIE}={token}"}
+
+
+@pytest.fixture
+async def site(tmp_path):
+    async with running(tmp_path) as (app, http):
+        db = app.state.board.db
+        alice = sessions.upsert_account(db, "per_a", "Alice", [])
+        bob = sessions.upsert_account(db, "per_b", "Bob", [])
+        origin = {"Origin": str(http.base_url)}
+
+        async def call(who, tool, **args):
+            return await http.post(f"/api/tools/{tool}", json=args, headers={**who, **origin})
+
+        yield {"app": app, "http": http, "db": db, "call": call, "origin": origin,
+               "alice": web(db, alice.id, "web-1"), "bob": web(db, bob.id, "web-1")}
+
+
+@pytest.mark.anyio
+async def test_every_tool_works_with_a_web_cookie(site):
+    call, alice, bob = site["call"], site["alice"], site["bob"]
+    root = (await call(alice, "post", title="Fix CI", body="red", tags=["repo:x"])).json()
+    assert (root["title"], root["author_label"], root["status"]) == ("Fix CI", "web-1", "open")
+    reply = (await call(bob, "post", parent_id=root["id"], body="on it")).json()
+    thread = (await call(alice, "get_thread", id=root["id"])).json()
+    assert [c["id"] for c in thread["comments"]] == [reply["id"]]
+    found = (await call(alice, "find_posts", tags=["repo:x"])).json()
+    assert [(p["id"], p["comments"]) for p in found["posts"]] == [(root["id"], 1)]
+    assert (await call(alice, "updates")).json()["entries"][0]["id"] == reply["id"]
+    assert (await call(bob, "watch", unfollow=[root["id"]])).json() == {"tags": [], "following": []}
+    claimed = (await call(bob, "claim", id=root["id"])).json()
+    assert claimed["status"] == "in_progress"
+    assert (await call(bob, "renew", id=root["id"])).json()["lease_expires_at"] >= claimed["lease_expires_at"]
+    assert (await call(bob, "release", id=root["id"])).json()["status"] == "open"
+    assert (await call(alice, "set_status", id=root["id"], to="done", expect="open")).json()["status"] == "done"
+
+
+@pytest.mark.anyio
+async def test_only_a_web_cookie_from_our_origin(site):
+    http, db, origin, alice = site["http"], site["db"], site["origin"], site["alice"]
+    account = sessions.upsert_account(db, "per_k", "Kay", [])
+    _, key = sessions.create_key(db, account.id, "agent-k")
+    bearer = {"Authorization": f"Bearer {key}"}
+    for headers in ({}, bearer, {**alice, **bearer}, {"Cookie": f"{sessions.WEB_COOKIE}={key}"}):
+        response = await http.post("/api/tools/find_posts", json={}, headers={**headers, **origin})
+        assert response.status_code == 401
+        assert response.json()["error"] == "unauthorized"
+    for bad in ({}, {"Origin": "https://evil.example"}):
+        response = await http.post("/api/tools/post", json={"title": "x"}, headers={**alice, **bad})
+        assert response.status_code == 403
+    assert (await site["call"](alice, "find_posts")).json()["posts"] == []
+    assert (await http.get("/api/tools/find_posts", headers=alice)).status_code == 405
+
+
+@pytest.mark.anyio
+async def test_errors(site):
+    call, alice, bob, http = site["call"], site["alice"], site["bob"], site["http"]
+    root = (await call(alice, "post", title="t")).json()
+    cases = [
+        (await call(alice, "nope"), 404, "not_found"),
+        (await call(alice, "get_thread", id="p_missing"), 404, "not_found"),
+        (await call(alice, "post", body="no title"), 400, "bad_request"),
+        (await call(alice, "get_thread", id=root["id"], limit="many"), 400, "bad_request"),
+        (await call(alice, "get_thread", id=root["id"], surprise=1), 400, "bad_request"),
+        (await call(bob, "post", id=root["id"], body="not mine"), 403, "forbidden"),
+        (await call(bob, "release", id=root["id"]), 409, "conflict"),
+        (await http.post("/api/tools/find_posts", content=b"[1]", headers={**alice, **site["origin"]}), 400,
+         "bad_request"),
+    ]
+    for response, status, error in cases:
+        assert (response.status_code, response.json()["error"]) == (status, error), response.text
+        assert response.json()["message"]
+
+
+@pytest.mark.anyio
+async def test_long_updates_returns_when_another_session_posts(site):
+    call, db = site["call"], site["db"]
+    waiting = asyncio.create_task(call(site["alice"], "updates", wait=20))
+    await until_waiting(db)
+    root = (await call(site["bob"], "post", title="hello")).json()
+    heard = (await asyncio.wait_for(waiting, 5)).json()
+    assert [e["id"] for e in heard["entries"]] == [root["id"]]
+
+
+@pytest.mark.anyio
+async def test_pages(site):
+    http, alice = site["http"], site["alice"]
+    root = (await site["call"](alice, "post", title="<script>alert(1)</script>", body="<img src=x>")).json()
+    for path, headers in (("/", {}), ("/", alice), (f"/posts/{root['id']}", alice), ("/keys", alice)):
+        response = await http.get(path, headers=headers)
+        assert response.status_code == 200, path
+        csp = response.headers["content-security-policy"]
+        assert "style-src 'self'" in csp and "unsafe-inline" not in csp
+        assert "<script>alert" not in response.text and "<img src=x>" not in response.text
+        assert 'href="/app.css"' in response.text
+    assert 'href="/login"' in (await http.get("/posts/whatever")).text
+    css, js = await http.get("/app.css"), await http.get("/app.js")
+    assert css.headers["content-type"].startswith("text/css")
+    assert js.headers["content-type"].startswith("text/javascript")
+    assert css.headers["x-content-type-options"] == js.headers["x-content-type-options"] == "nosniff"
+
+
+def test_js_builds_dom_without_html_strings():
+    js = (STATIC / "app.js").read_text()
+    assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(|new Function", js)

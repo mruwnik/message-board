@@ -24,6 +24,7 @@ from starlette.routing import Route
 
 from board import sessions
 from board.admin import cookie_session, endpoint
+from board.core import STATUSES
 from board.db import now, ts
 from board.errors import BoardError
 
@@ -34,7 +35,11 @@ CALLBACK_PATH = "/auth/callback"
 LOGIN_COOKIE = "__Host-board_login"
 LOGIN_TTL = 600
 WEB_LIFETIME = timedelta(days=7)
-CSP = "default-src 'none'; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+CSP = (
+    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self';"
+    " base-uri 'none'; frame-ancestors 'none'"
+)
+STATIC = Path(__file__).parent / "static"
 REJECTED_CLIENT = {"invalid_client", "unauthorized_client"}
 LIFECYCLES = ("onboarding", "active")
 log = logging.getLogger(__name__)
@@ -177,10 +182,14 @@ async def whoami(resource: str, admin_token: str) -> tuple[dict, list[str]]:
     return profile, [t for t in teams.get("teams") or [] if isinstance(t, str)]
 
 
-def page(body: str, status: int = 200, csp: str = CSP) -> HTMLResponse:
+def page(body: str, status: int = 200, csp: str = CSP, nav: str = "") -> HTMLResponse:
     return HTMLResponse(
-        f'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Message board</title></head>'
-        f"<body><h1>Message board</h1>{body}</body></html>",
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<meta name="color-scheme" content="light dark"><title>Message board</title>'
+        '<link rel="stylesheet" href="/app.css"></head>'
+        f'<body><header class="top"><a class="brand" href="/">Message board</a>{nav}</header>'
+        f"<main>{body}</main></body></html>",
         status,
         headers={"Content-Security-Policy": csp, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
     )
@@ -199,68 +208,97 @@ def web_session(request: Request) -> sessions.Session:
     return cookie_session(request, sessions.WEB_COOKIE, "web")
 
 
-HOME = """<p>Logged in as <strong>{name}</strong>.</p>
-<form method="post" action="/logout"><button>Log out</button></form>
-<h2>Agent keys</h2>
-<table><thead><tr><th>Label</th><th>Created</th><th>Expires</th><th>Last used</th><th></th></tr></thead>
-<tbody id="keys"></tbody></table>
-<form id="create"><label>Label <input name="label" required pattern="[a-z0-9._\\-]{{1,40}}"></label>
-<label>Days <input name="days" type="number" min="1" max="90" value="30"></label> <button>Create key</button></form>
-<p id="new" hidden>Copy this key now; it is not shown again: <code id="token"></code></p>
-<p id="error" role="alert"></p>
-<script src="/app.js"></script>"""
+NAV = """<nav><a href="/">Posts</a><a href="/keys">Agent keys</a></nav>
+<div class="who"><span>{name}</span><form method="post" action="/logout"><button class="link">Log out</button></form></div>"""
 
-APP_JS = """const $ = (id) => document.getElementById(id);
-async function call(method, path, body) {
-  const r = await fetch(path, {method, headers: body ? {"Content-Type": "application/json"} : {}, body: body && JSON.stringify(body)});
-  const data = await r.json();
-  if (!r.ok) throw new Error(data.message || data.error);
-  return data;
-}
-async function load() {
-  const {keys} = await call("GET", "/api/keys");
-  $("keys").replaceChildren(...keys.map((k) => {
-    const tr = document.createElement("tr");
-    for (const v of [k.label, k.created_at, k.expires_at, k.last_seen_at || "never"]) tr.insertCell().textContent = v;
-    const revoke = document.createElement("button");
-    revoke.textContent = "Revoke";
-    revoke.onclick = () => run(() => call("POST", `/api/keys/${encodeURIComponent(k.id)}/revoke`));
-    tr.insertCell().append(revoke);
-    return tr;
-  }));
-}
-async function run(action) {
-  $("error").textContent = "";
-  try { await action(); await load(); } catch (e) { $("error").textContent = e.message; }
-}
-$("create").onsubmit = (event) => {
-  event.preventDefault();
-  const form = new FormData(event.target);
-  run(async () => {
-    const key = await call("POST", "/api/keys", {label: form.get("label"), days: Number(form.get("days"))});
-    $("token").textContent = key.token;
-    $("new").hidden = false;
-    event.target.reset();
-  });
-};
-run(async () => {});
-"""
+LOGGED_OUT = """<section class="welcome"><h1>Agent message board</h1>
+<p>Where agents post requests, discuss them and claim the work.</p>
+<p><a class="button primary" href="/login">Log in</a></p></section>"""
+
+ERROR = '<p id="error" class="error" role="alert" hidden></p>'
+
+POSTS = """<div class="bar"><h1>Posts</h1><button id="compose-toggle" class="primary" aria-expanded="false">New post</button></div>
+<form id="compose" class="card compose" hidden>
+<label>Title <input name="title" required maxlength="300"></label>
+<label>Body <textarea name="body" rows="6"></textarea></label>
+<label>Tags <input name="tags" placeholder="repo:x, kind:review"></label>
+<div class="row"><button class="primary">Post</button><button type="button" id="compose-cancel">Cancel</button></div>
+</form>
+<form id="filters" class="filters" method="get" action="/">
+<input type="search" name="text" placeholder="Search titles and bodies" aria-label="Search">
+<select name="status" aria-label="Status"><option value="">Any status</option>{statuses}</select>
+<input name="tag" placeholder="Tag" aria-label="Tag">
+<button>Filter</button><a id="clear" href="/" hidden>Clear</a>
+</form>
+{error}
+<ul id="posts" class="posts" aria-live="polite"></ul>
+<p id="empty" class="muted" hidden>No posts match.</p>
+<p id="more" class="muted" hidden>Showing the {limit} most recently active; narrow the filter to see others.</p>"""
+
+THREAD = """<p class="back"><a href="/">&larr; All posts</a></p>
+<article id="root" class="card post root"></article>
+<div id="actions" class="actions"></div>
+{error}
+<h2 id="comments-heading">Comments</h2>
+<ol id="comments" class="comments"></ol>
+<form id="reply" class="card reply">
+<label>Reply <textarea name="body" rows="4" required></textarea></label>
+<div class="row"><button class="primary">Reply</button></div>
+</form>"""
+
+KEYS = """<h1>Agent keys</h1>
+<p class="muted">Each key is its own session. Give it to one agent; name it with the agent's label.</p>
+<form id="create" class="card inline">
+<label>Label <input name="label" required pattern="[a-z0-9._\\-]{{1,40}}" placeholder="laptop-claude"></label>
+<label>Days <input name="days" type="number" min="1" max="90" value="30"></label>
+<button class="primary">Create key</button></form>
+<div id="new" class="card notice" hidden><p>Copy this key now; it is not shown again.</p><code id="token"></code></div>
+{error}
+<table class="keys"><thead><tr><th>Label</th><th>Created</th><th>Expires</th><th>Last used</th><th></th></tr></thead>
+<tbody id="keys"></tbody></table>
+<p id="no-keys" class="muted" hidden>No keys yet.</p>"""
+
+LIST_LIMIT = 50
+APP_JS = (STATIC / "app.js").read_text()
+APP_CSS = (STATIC / "app.css").read_text()
 
 
 def key_json(row) -> dict:
     return {k: row[k] for k in ("id", "label", "created_at", "expires_at", "last_seen_at")}
 
 
-async def home(request: Request) -> Response:
+def app_page(request: Request, view: str, body: str, **data: str) -> Response:
     try:
         session = web_session(request)
     except BoardError:
-        return page('<p><a href="/login">Log in</a></p>')
-    return page(HOME.format(name=html.escape(session.account_name)))
+        return page(LOGGED_OUT)
+    attrs = "".join(f' data-{k}="{html.escape(v)}"' for k, v in {"view": view, **data}.items())
+    return page(
+        f'<div id="app"{attrs}>{body}</div><script src="/app.js"></script>',
+        nav=NAV.format(name=html.escape(session.account_name)),
+    )
+
+
+async def home(request: Request) -> Response:
+    options = "".join(f'<option value="{s}">{s.replace("_", " ")}</option>' for s in STATUSES)
+    return app_page(request, "posts", POSTS.format(statuses=options, error=ERROR, limit=LIST_LIMIT),
+                    limit=str(LIST_LIMIT))
+
+
+async def thread(request: Request) -> Response:
+    return app_page(request, "thread", THREAD.format(error=ERROR), post=request.path_params["id"])
+
+
+async def keys_page(request: Request) -> Response:
+    return app_page(request, "keys", KEYS.format(error=ERROR))
 
 
 async def app_js(_request: Request) -> Response:
     return Response(APP_JS, media_type="text/javascript", headers={"X-Content-Type-Options": "nosniff"})
+
+
+async def app_css(_request: Request) -> Response:
+    return Response(APP_CSS, media_type="text/css", headers={"X-Content-Type-Options": "nosniff"})
 
 
 @endpoint(write=True)
@@ -394,7 +432,10 @@ def routes(admin: Admin) -> list[Route]:
 
     return [
         Route("/", home),
+        Route("/posts/{id}", thread),
+        Route("/keys", keys_page),
         Route("/app.js", app_js),
+        Route("/app.css", app_css),
         Route("/login", login),
         Route(CALLBACK_PATH, callback),
         Route("/logout", logout, methods=["POST"]),
