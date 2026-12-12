@@ -278,3 +278,14 @@ async def test_include_own_over_the_browser_path(site):
     assert (await call(alice, "updates", cursor=start)).json()["entries"] == []
     heard = (await call(alice, "updates", cursor=start, include_own=True)).json()
     assert [e["id"] for e in heard["entries"]] == [mine["id"]]
+
+
+@pytest.mark.anyio
+async def test_open_thread_hears_comments_without_following(site):
+    call, alice, bob = site["call"], site["alice"], site["bob"]
+    root = (await call(alice, "post", title="t")).json()
+    start = (await call(bob, "updates")).json()["cursor"]
+    reply = (await call(alice, "post", parent_id=root["id"], body="c")).json()
+    assert (await call(bob, "updates", cursor=start)).json()["entries"] == []
+    heard = (await call(bob, "updates", cursor=start, thread=root["id"])).json()
+    assert [e["id"] for e in heard["entries"]] == [reply["id"]]
