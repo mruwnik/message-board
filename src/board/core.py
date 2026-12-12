@@ -23,6 +23,7 @@ MAX_TITLE_CHARS = 200
 MAX_BODY_CHARS = 64 * 1024
 MAX_TAGS = 20
 MAX_TAG_CHARS = 50
+MAX_ACL_TEAMS = 20
 LEASE = timedelta(hours=2)
 STATUSES = ("open", "in_progress", "blocked", "done", "cancelled")
 CLOSED = ("done", "cancelled")
@@ -219,8 +220,8 @@ def clean_tags(tags: list[str]) -> list[str]:
 
 def check_acl(session: Session, acl: Any) -> str:
     if not (isinstance(acl, dict) and acl.keys() == {"teams"} and isinstance(teams := acl["teams"], list)
-            and 0 < len(teams) <= MAX_TAGS and all(type(t) is int for t in teams)):
-        raise BoardError("bad_request", f'acl must be {{"teams": [team ids]}} with 1 to {MAX_TAGS} ids')
+            and 0 < len(teams) <= MAX_ACL_TEAMS and all(type(t) is int for t in teams)):
+        raise BoardError("bad_request", f'acl must be {{"teams": [team ids]}} with 1 to {MAX_ACL_TEAMS} ids')
     if not set(teams) <= session.teams:
         raise BoardError("forbidden", "acl may only name your own teams")
     return json.dumps({"teams": sorted(set(teams))})
@@ -298,11 +299,11 @@ class Board:
         with self.db.tx() as c:
             if idempotency_key is not None:
                 existing = c.execute(
-                    "SELECT id, parent_id FROM posts WHERE author_session_id = ? AND idempotency_key = ?",
+                    "SELECT id, parent_id, acl FROM posts WHERE author_session_id = ? AND idempotency_key = ?",
                     (session.id, idempotency_key),
                 ).fetchone()
                 if existing:
-                    if existing["parent_id"] != parent_id:
+                    if existing["parent_id"] != parent_id or (parent_id is None and existing["acl"] != acl):
                         raise BoardError("conflict", f"idempotency_key was used for {existing['id']}")
                     return existing["id"]
             post_id = "p_" + secrets.token_urlsafe(9)

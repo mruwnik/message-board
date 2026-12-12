@@ -39,7 +39,7 @@ class Session:
     kind: str
     created_at: datetime
     expires_at: datetime
-    teams: frozenset[int] = frozenset()
+    teams: frozenset[int]
 
 
 def hash_token(token: str) -> str:

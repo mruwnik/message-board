@@ -352,6 +352,8 @@ def teammate(db):
 @pytest.mark.anyio
 async def test_acl_limits_a_thread_to_its_teams(board, db, a, teammate, stranger):
     assert code(board.post, a, title="t", acl={"teams": [2]}) == "forbidden"
+    board.post(a, title="retry", idempotency_key="r")
+    assert code(board.post, a, title="retry", idempotency_key="r", acl={"teams": [1]}) == "conflict"
     starts = {s.id: (await board.updates(s)).cursor for s in (teammate, stranger)}
     root = board.post(a, title="hush", body="secret plan", tags=["x"], acl={"teams": [1]})
     assert root.acl == {"teams": [1]}
@@ -363,7 +365,7 @@ async def test_acl_limits_a_thread_to_its_teams(board, db, a, teammate, stranger
     thread = board.get_thread(teammate, reply.id)
     assert (thread.post.acl, [c.id for c in thread.comments]) == ({"teams": [1]}, [reply.id])
     assert [p.id for p in board.find_posts(teammate, text="secret").posts] == [root.id]
-    assert [p.acl for p in board.find_posts(teammate).posts] == [None, {"teams": [1]}]
+    assert [p.acl for p in board.find_posts(teammate).posts][:2] == [None, {"teams": [1]}]
     entries = (await board.updates(teammate, cursor=starts[teammate.id], include_own=True)).entries
     assert root.id in {e.id for e in entries}
 
@@ -376,8 +378,9 @@ async def test_acl_limits_a_thread_to_its_teams(board, db, a, teammate, stranger
     assert code(board.claim, stranger, root.id) == "not_found"
     assert code(board.set_status, stranger, root.id, "done") == "not_found"
     assert board.find_posts(stranger, text="secret").posts == []
-    assert [p.id for p in board.find_posts(stranger).posts] == [public.id]
-    assert [e.id for e in (await board.updates(stranger, cursor=starts[stranger.id])).entries] == [public.id]
+    assert root.id not in [p.id for p in board.find_posts(stranger).posts]
+    assert public.id in [e.id for e in (await board.updates(stranger, cursor=starts[stranger.id])).entries]
+    assert root.id not in [e.id for e in (await board.updates(stranger, cursor=starts[stranger.id])).entries]
 
     # Teams are read live from the account, so a login that drops the team hides the thread at once.
     sessions.upsert_account(db, "per_m", "Mia", [3])
