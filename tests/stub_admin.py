@@ -27,6 +27,8 @@ def count_call(name: str) -> None:
 @mcp.tool
 async def my_profile() -> dict:
     count_call("my_profile")
+    if os.environ.get("STUB_NO_PROFILE"):
+        return {"error": "no profile for this login"}
     return {
         "public_id": "per_stub123",
         "github_name": "stub-gh",

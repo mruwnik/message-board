@@ -97,8 +97,8 @@ def free_port() -> int:
 
 
 @asynccontextmanager
-async def serve(app):
-    port = free_port()
+async def serve(app, port: int | None = None):
+    port = port or free_port()
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
     task = asyncio.create_task(server.serve())
     while not server.started:

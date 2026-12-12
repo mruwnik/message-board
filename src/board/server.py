@@ -11,7 +11,7 @@ from fastmcp.server.auth.auth import AccessToken, TokenVerifier
 from fastmcp.server.dependencies import get_access_token
 from starlette.applications import Starlette
 
-from board import admin, sessions
+from board import admin, sessions, web
 from board.core import Board, Post, Status, Thread, Updates, Watch
 from board.db import Database
 from board.errors import BoardError
@@ -24,9 +24,10 @@ log = logging.getLogger(__name__)
 class Config:
     db_path: str
     base_url: str = "http://localhost:8000"
-    admin_url: str = ""
+    # Local runs log in through staging, never prod admin.
+    admin_url: str = "https://staging-admin.example"
     client_id: str = ""
-    allowed_teams: tuple[str, ...] = ()
+    state_path: str = ".state/admin-client.json"
     admin_account_ids: tuple[str, ...] = field(default=())
 
     @classmethod
@@ -37,9 +38,9 @@ class Config:
         return cls(
             db_path=os.environ.get("BOARD_DB", "board.db"),
             base_url=os.environ.get("BOARD_BASE_URL", cls.base_url),
-            admin_url=os.environ.get("BOARD_ADMIN_URL", ""),
+            admin_url=os.environ.get("BOARD_ADMIN_URL", cls.admin_url),
             client_id=os.environ.get("BOARD_CLIENT_ID", ""),
-            allowed_teams=items("BOARD_ALLOWED_TEAMS"),
+            state_path=os.environ.get("BOARD_STATE", cls.state_path),
             admin_account_ids=items("BOARD_ADMIN_ACCOUNTS"),
         )
 
@@ -171,6 +172,7 @@ def create_app(config: Config) -> Starlette:
     board = Board(Database(config.db_path))
     app = build_mcp(board).http_app(path="/mcp")
     app.router.routes.extend(admin.routes)
+    app.router.routes.extend(web.routes(config))
     app.state.board = board
     app.state.config = config
     return app

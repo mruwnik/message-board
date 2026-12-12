@@ -1,0 +1,243 @@
+"""Browser login through tests/stub_admin.py (never the real admin), and agent-key management."""
+
+import json
+import os
+import subprocess
+import sys
+import time
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import replace
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+import pytest
+from fastmcp import Client
+
+from board import sessions
+from board.server import Config, create_app
+from test_acceptance import free_port, serve
+
+STUB = Path(__file__).parent / "stub_admin.py"
+
+
+@contextmanager
+def stub_admin(tmp: Path, **env: str):
+    tmp.mkdir(exist_ok=True)
+    calls = tmp / "calls"
+    calls.touch()
+    port = free_port()
+    url = f"http://localhost:{port}"
+    env = {**os.environ, **env, "STUB_CALLS_FILE": str(calls), "FASTMCP_HOME": str(tmp / "fastmcp")}
+    proc = subprocess.Popen([sys.executable, str(STUB), str(port)], env=env)
+    try:
+        for _ in range(100):
+            try:
+                httpx.get(f"{url}/.well-known/oauth-authorization-server", timeout=1)
+                break
+            except httpx.HTTPError:
+                time.sleep(0.1)
+        else:
+            raise RuntimeError("stub admin did not start")
+        yield {"url": url, "calls": calls}
+    finally:
+        proc.terminate()
+        proc.wait()
+
+
+@pytest.fixture(scope="module")
+def admin(tmp_path_factory):
+    with stub_admin(tmp_path_factory.mktemp("stub")) as admin:
+        yield admin
+
+
+@pytest.fixture
+def config(tmp_path, admin):
+    return Config(
+        db_path=str(tmp_path / "board.db"),
+        admin_url=admin["url"],
+        state_path=str(tmp_path / "state" / "admin-client.json"),
+    )
+
+
+@asynccontextmanager
+async def running(config, port: int | None = None):
+    port = port or free_port()
+    app = create_app(replace(config, base_url=f"http://127.0.0.1:{port}"))
+    async with serve(app, port) as mcp_url:
+        base = mcp_url.removesuffix("/mcp")
+        async with httpx.AsyncClient(base_url=base, timeout=10) as http:
+            yield app, http
+
+
+def set_cookies(response: httpx.Response) -> dict[str, str]:
+    """httpx will not send Secure cookies over http, so the tests carry cookies by hand."""
+    return {c.split("=", 1)[0]: c.split("=", 1)[1].split(";")[0] for c in response.headers.get_list("set-cookie")}
+
+
+async def start_login(http) -> tuple[str, dict[str, str]]:
+    """Follows /login through the stub's auto-approving /authorize; returns the callback URL and cookies."""
+    to_admin = await http.get("/login")
+    assert to_admin.status_code in (302, 303, 307)
+    callback = httpx.get(to_admin.headers["location"]).headers["location"]
+    return callback, as_header(set_cookies(to_admin))
+
+
+async def log_in(http) -> httpx.Response:
+    callback, cookies = await start_login(http)
+    return await http.get(callback, headers=cookies)
+
+
+def as_header(cookies: dict[str, str]) -> dict[str, str]:
+    return {"Cookie": "; ".join(f"{k}={v}" for k, v in cookies.items())} if cookies else {}
+
+
+def web_cookie(response) -> dict[str, str]:
+    return as_header({sessions.WEB_COOKIE: set_cookies(response)[sessions.WEB_COOKIE]})
+
+
+@pytest.mark.anyio
+async def test_login(config, admin):
+    async with running(config) as (app, http):
+        to_admin = await http.get("/login")
+        query = parse_qs(urlparse(to_admin.headers["location"]).query)
+        assert query["resource"] == [f"{admin['url']}/mcp"]
+        assert query["code_challenge_method"] == ["S256"]
+        assert query["redirect_uri"] == [f"{http.base_url}/auth/callback"]
+
+        calls_before = admin["calls"].read_text().split()
+        done = await log_in(http)
+        assert done.status_code in (302, 303)
+        assert admin["calls"].read_text().split()[len(calls_before):] == ["my_profile", "my_teams"]
+        header = next(c for c in done.headers.get_list("set-cookie") if c.startswith(sessions.WEB_COOKIE))
+        assert {"HttpOnly", "Secure", "SameSite=lax", "Path=/"} <= {p.strip() for p in header.split(";")}
+
+        db = app.state.board.db
+        account = db.conn.execute("SELECT * FROM accounts").fetchone()
+        assert (account["id"], account["name"], json.loads(account["teams"])) == (
+            "per_stub123", "Stub Person", ["core", "agents"]
+        )
+        session = sessions.authenticate(db, set_cookies(done)[sessions.WEB_COOKIE])
+        assert (session.kind, session.label) == ("web", "web-1")
+        dump = "\n".join(db.conn.iterdump())
+        assert "test_access_token_" not in dump and "test_refresh_token_" not in dump
+
+        home = await http.get("/", headers=web_cookie(done))
+        assert "Stub Person" in home.text
+        assert "default-src 'none'" in home.headers["content-security-policy"]
+
+        second = await log_in(http)
+        assert sessions.authenticate(db, set_cookies(second)[sessions.WEB_COOKIE]).label == "web-2"
+
+        logout = await http.post("/logout", headers={**web_cookie(done), "Origin": str(http.base_url)})
+        assert logout.status_code in (302, 303)
+        assert (await http.get("/", headers=web_cookie(done))).text.count("/login") >= 1
+        with pytest.raises(Exception):
+            sessions.authenticate(db, set_cookies(done)[sessions.WEB_COOKIE])
+
+
+@pytest.mark.anyio
+async def test_login_refused_without_admin_profile(config, tmp_path):
+    with stub_admin(tmp_path / "stub", STUB_NO_PROFILE="1") as admin:
+        async with running(replace(config, admin_url=admin["url"])) as (app, http):
+            done = await log_in(http)
+            assert done.status_code == 403
+            assert sessions.WEB_COOKIE not in set_cookies(done)
+            db = app.state.board.db
+            assert db.conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] == 0
+
+
+@pytest.mark.anyio
+async def test_state_mismatch_rejected(config):
+    async with running(config) as (app, http):
+        callback, cookies = await start_login(http)
+        _, other_cookies = await start_login(http)
+        for jar in (other_cookies, {}):
+            done = await http.get(callback, headers=jar)
+            assert done.status_code == 400
+            assert sessions.WEB_COOKIE not in set_cookies(done)
+        tampered = callback.replace("state=", "state=x")
+        assert (await http.get(tampered, headers=cookies)).status_code == 400
+
+
+@pytest.mark.anyio
+async def test_disabled_account_refused(config):
+    async with running(config) as (app, http):
+        db = app.state.board.db
+        sessions.upsert_account(db, "per_stub123", "Stub Person", [])
+        with db.tx() as c:
+            c.execute("UPDATE accounts SET disabled = 1 WHERE id = 'per_stub123'")
+        done = await log_in(http)
+        assert done.status_code == 403
+        assert sessions.WEB_COOKIE not in set_cookies(done)
+
+
+@pytest.mark.anyio
+async def test_registers_once_and_again_when_admin_forgets(config):
+    state, port = Path(config.state_path), free_port()
+    async with running(config, port) as (app, http):
+        assert not state.exists()
+        await log_in(http)
+        first = json.loads(state.read_text())["client_id"]
+        assert state.stat().st_mode & 0o777 == 0o600
+    async with running(config, port) as (app, http):
+        assert sessions.WEB_COOKIE in set_cookies(await log_in(http))
+        assert json.loads(state.read_text())["client_id"] == first
+    state.write_text(json.dumps({**json.loads(state.read_text()), "client_id": "forgotten"}))
+    async with running(config, port) as (app, http):
+        assert sessions.WEB_COOKIE in set_cookies(await log_in(http))
+        assert json.loads(state.read_text())["client_id"] not in ("forgotten", first)
+
+
+@pytest.mark.anyio
+async def test_configured_client_id_skips_registration(config):
+    port = free_port()
+    async with running(config, port) as (app, http):
+        await log_in(http)
+    client_id = json.loads(Path(config.state_path).read_text())["client_id"]
+    Path(config.state_path).unlink()
+    async with running(replace(config, client_id=client_id), port) as (app, http):
+        assert sessions.WEB_COOKIE in set_cookies(await log_in(http))
+    assert not Path(config.state_path).exists()
+
+
+@pytest.mark.anyio
+async def test_keys(config):
+    async with running(config) as (app, http):
+        cookie = web_cookie(await log_in(http))
+        origin = {"Origin": str(http.base_url)}
+
+        created = await http.post("/api/keys", json={"label": "agent-x", "days": 3}, headers={**cookie, **origin})
+        assert created.status_code == 201
+        key = created.json()
+        assert key["token"].startswith("bk_") and key["label"] == "agent-x"
+
+        listed = (await http.get("/api/keys", headers=cookie)).json()["keys"]
+        assert [(k["id"], k["label"]) for k in listed] == [(key["id"], "agent-x")]
+        assert "token" not in listed[0]
+
+        async with Client(f"{http.base_url}/mcp", auth=key["token"]) as agent:
+            assert (await agent.call_tool("watch", {})).structured_content is not None
+
+        headers = {"Authorization": f"Bearer {key['token']}"}
+        assert (await http.get("/api/keys", headers=headers)).status_code == 401
+        assert (await http.get("/api/keys", headers={**cookie, **headers})).status_code == 401
+        assert (await http.post("/api/keys", json={"label": "k2"}, headers={**headers, **origin})).status_code == 401
+        assert (await http.get("/api/keys", headers={"Cookie": f"{sessions.WEB_COOKIE}={key['token']}"})).status_code == 401
+
+        for bad in ({}, {"Origin": "https://evil.example"}):
+            assert (await http.post("/api/keys", json={"label": "k3"}, headers={**cookie, **bad})).status_code == 403
+            revoke = await http.post(f"/api/keys/{key['id']}/revoke", headers={**cookie, **bad})
+            assert revoke.status_code == 403
+        assert (await http.post("/api/keys", json={"label": "Bad Label"}, headers={**cookie, **origin})).status_code == 400
+
+        db = app.state.board.db
+        other = sessions.upsert_account(db, "per_other", "Other", ["agents"])
+        foreign, _ = sessions.create_key(db, other.id, "theirs")
+        assert (await http.post(f"/api/keys/{foreign.id}/revoke", headers={**cookie, **origin})).status_code == 404
+        sessions.live_session(db, foreign.id)
+
+        assert (await http.post(f"/api/keys/{key['id']}/revoke", headers={**cookie, **origin})).status_code == 200
+        assert (await http.get("/api/keys", headers=cookie)).json()["keys"] == []
+        response = await http.post(f"{http.base_url}/mcp", headers={"Authorization": f"Bearer {key['token']}"}, json={})
+        assert response.status_code == 401
