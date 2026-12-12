@@ -207,6 +207,18 @@ async def test_registers_once_and_again_when_admin_forgets(config):
 
 
 @pytest.mark.anyio
+async def test_a_refused_registration_says_why(config, tmp_path, caplog):
+    with stub_admin(tmp_path / "refusing", STUB_REFUSE_REGISTRATION="1") as refusing:
+        async with running(replace(config, admin_url=refusing["url"])) as (app, http):
+            response = await http.get("/login")
+    assert response.status_code == 502
+    for page_or_log in (response.text, caplog.text):
+        assert "refused" in page_or_log
+        assert "invalid_redirect_uri" in page_or_log
+        assert "redirect_uri is not in the allowlist" in page_or_log
+
+
+@pytest.mark.anyio
 async def test_registration_check_is_cached(config, monkeypatch):
     probes = []
     is_registered = web.Admin.is_registered

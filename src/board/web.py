@@ -120,6 +120,13 @@ class Admin:
                 "token_endpoint_auth_method": "none",
             },
         )
+        if 400 <= response.status_code < 500:
+            try:
+                body = response.json()
+                reason = f"{body['error']}: {body.get('error_description') or ''}".rstrip(": ")
+            except (ValueError, KeyError, TypeError):
+                reason = f"HTTP {response.status_code}"
+            raise RegistrationRefused(reason)
         response.raise_for_status()
         client_id = response.json()["client_id"]
         self.state_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -372,11 +379,18 @@ async def revoke_key(request: Request) -> JSONResponse:
     return JSONResponse({"revoked": key_id})
 
 
+class RegistrationRefused(Exception):
+    """Admin answered /register with an OAuth error, e.g. a callback missing from its redirect allowlist."""
+
+
 async def start_login(admin: Admin, next_path: str = "/") -> Response:
     """next_path must come from the board's own code, never from the request, or this is an open redirect."""
     try:
         async with httpx.AsyncClient(timeout=15) as http:
             client_id = await admin.client_id(http)
+    except RegistrationRefused as e:
+        log.warning("admin refused the board's registration: %s", e)
+        return refusal(f"Admin refused the board's registration ({e}). The board can't log anyone in until that's fixed.", 502)
     except (httpx.HTTPError, KeyError, ValueError) as e:
         log.warning("admin registration failed: %s", type(e).__name__)
         return refusal("Could not reach admin to log in. Try again later.", 502)

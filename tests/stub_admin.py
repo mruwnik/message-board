@@ -5,6 +5,7 @@ import sys
 
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.in_memory import InMemoryOAuthProvider
+from mcp.server.auth.provider import RegistrationError
 from mcp.server.auth.settings import ClientRegistrationOptions
 
 PORT = int(sys.argv[1])
@@ -16,6 +17,12 @@ class Provider(InMemoryOAuthProvider):
     async def verify_token(self, token: str):
         # Like admin with a GitHub login it has no person record for: the token is issued, then refused.
         return None if os.environ.get("STUB_UNKNOWN_PERSON") else await super().verify_token(token)
+
+    async def register_client(self, client_info):
+        # Like admin before its redirect allowlist names the board's callback.
+        if os.environ.get("STUB_REFUSE_REGISTRATION"):
+            raise RegistrationError("invalid_redirect_uri", "redirect_uri is not in the allowlist")
+        await super().register_client(client_info)
 
 
 mcp = FastMCP(
