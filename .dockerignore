@@ -1,0 +1,10 @@
+.git
+.venv
+.state
+.claude
+docs
+tests
+board-dev.db*
+**/*.db*
+**/__pycache__
+**/*.py[oc]
