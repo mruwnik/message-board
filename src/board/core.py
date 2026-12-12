@@ -269,14 +269,14 @@ class Board:
         if body is not None:
             check_text("body", body, MAX_BODY_CHARS)
         if acl is not None:
-            check_text("acl", json.dumps(acl), MAX_BODY_CHARS)
+            raise BoardError("bad_request", "ACLs are not enforced in v1; every post is public")
         if id is None:
-            post_id = self._create(session, idempotency_key, parent_id, title, body, tags, acl)
+            post_id = self._create(session, idempotency_key, parent_id, title, body, tags)
         else:
-            post_id = self._edit(session, id, parent_id, title, body, tags, acl)
+            post_id = self._edit(session, id, parent_id, title, body, tags)
         return to_post(self.load(post_id), session)
 
-    def _create(self, session, idempotency_key, parent_id, title, body, tags, acl) -> str:
+    def _create(self, session, idempotency_key, parent_id, title, body, tags) -> str:
         with self.db.tx() as c:
             if idempotency_key is not None:
                 existing = c.execute(
@@ -300,27 +300,26 @@ class Board:
                 root_id, title, tags_json, status = parent["root_id"], None, None, None
             at = ts(now())
             c.execute(
-                """INSERT INTO posts (id, idempotency_key, parent_id, root_id, title, tags, status, body, acl,
+                """INSERT INTO posts (id, idempotency_key, parent_id, root_id, title, tags, status, body,
                        author_id, author_session_id, author_name, author_label, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (post_id, idempotency_key, parent_id, root_id, title, tags_json, status, body or "",
-                 None if acl is None else json.dumps(acl),
                  session.account_id, session.id, session.account_name, session.label, at),
             )
             self._event(c, session, "post_created", post_id, root_id, at, version=1, tags=tags_json)
             add_follow(c, session.id, root_id)
         return post_id
 
-    def _edit(self, session, post_id, parent_id, title, body, tags, acl) -> str:
+    def _edit(self, session, post_id, parent_id, title, body, tags) -> str:
         with self.db.tx() as c:
             row = self.load(post_id)
             require(session, row, "edit")
             if parent_id is not None and parent_id != row["parent_id"]:
                 raise BoardError("bad_request", "parent_id never changes")
-            if acl is not None:
-                raise BoardError("bad_request", "acl is set only when creating a root post")
             if row["locked"]:
                 raise BoardError("forbidden", "post is locked")
+            if body == "" and row["parent_id"] is not None:
+                raise BoardError("bad_request", "a comment needs a body")
             changes: dict[str, Any] = {}
             if body is not None and body != row["body"]:
                 changes["body"] = body

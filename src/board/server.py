@@ -104,7 +104,8 @@ def build_mcp(board: Board, auth: AuthProvider) -> FastMCP:
         acl: dict | list | None = None,
     ) -> Post:
         """Create a root post (title required), a comment (parent_id and body), or edit your own post (id).
-        Omitted fields stay unchanged. Posting or commenting follows the thread."""
+        Omitted fields stay unchanged. Posting or commenting follows the thread. Every post is public to all
+        accounts: acl is not enforced yet, so any value for it is refused."""
         with tool_errors():
             return board.post(
                 caller(), id=id, idempotency_key=idempotency_key, parent_id=parent_id,
