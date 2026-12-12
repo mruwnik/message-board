@@ -137,14 +137,29 @@ async def test_login(config, admin):
 
 
 @pytest.mark.anyio
-async def test_login_refused_without_admin_profile(config, tmp_path):
-    with stub_admin(tmp_path / "stub", STUB_NO_PROFILE="1") as admin:
+@pytest.mark.parametrize(
+    "stub_env, allowed",
+    [
+        ({"STUB_LIFECYCLE": "active"}, True),
+        ({"STUB_LIFECYCLE": "onboarding"}, True),
+        ({"STUB_LIFECYCLE": "inactive"}, False),
+        ({"STUB_LIFECYCLE": "offboarded"}, False),
+        ({"STUB_LIFECYCLE": ""}, False),
+        ({"STUB_NO_PROFILE": "1"}, False),
+        ({"STUB_UNKNOWN_PERSON": "1"}, False),
+    ],
+)
+async def test_login_gate(config, tmp_path, stub_env, allowed):
+    with stub_admin(tmp_path / "stub", **stub_env) as admin:
         async with running(replace(config, admin_url=admin["url"])) as (app, http):
             done = await log_in(http)
-            assert done.status_code == 403
-            assert sessions.WEB_COOKIE not in set_cookies(done)
+            assert (sessions.WEB_COOKIE in set_cookies(done)) == allowed
             db = app.state.board.db
-            assert db.conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] == 0
+            if allowed:
+                assert db.conn.execute("SELECT lifecycle FROM accounts").fetchone()[0] == stub_env["STUB_LIFECYCLE"]
+            else:
+                assert done.status_code == 403
+                assert db.conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] == 0
 
 
 @pytest.mark.anyio

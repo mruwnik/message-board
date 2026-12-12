@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlencode
 
 import httpx
+import httpx2
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 from starlette.requests import Request
@@ -22,6 +23,7 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 from starlette.routing import Route
 
 from board import sessions
+from board.admin import cookie_session, endpoint
 from board.db import now, ts
 from board.errors import BoardError
 
@@ -33,8 +35,8 @@ LOGIN_COOKIE = "__Host-board_login"
 LOGIN_TTL = 600
 WEB_LIFETIME = timedelta(days=7)
 CSP = "default-src 'none'; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
-STATUS = {"bad_request": 400, "unauthorized": 401, "forbidden": 403, "not_found": 404, "conflict": 409}
 REJECTED_CLIENT = {"invalid_client", "unauthorized_client"}
+LIFECYCLES = ("onboarding", "active")
 log = logging.getLogger(__name__)
 
 
@@ -141,14 +143,38 @@ def display_name(profile: dict) -> str | None:
     return profile.get("preferred_name") or full or profile.get("github_name")
 
 
-async def whoami(resource: str, admin_token: str) -> tuple[str, str, list[str]] | None:
-    async with Client(StreamableHttpTransport(resource, auth=admin_token)) as admin:
-        profile = tool_data(await admin.call_tool("my_profile", {}))
-        teams = tool_data(await admin.call_tool("my_teams", {}))
-    public_id = profile.get("public_id")
-    if not isinstance(public_id, str):
-        return None
-    return public_id, display_name(profile) or public_id, [t for t in teams.get("teams") or [] if isinstance(t, str)]
+def may_log_in(profile: dict) -> bool:
+    return profile.get("lifecycle") in LIFECYCLES
+
+
+class NoPerson(Exception):
+    pass
+
+
+class Bearer(httpx2.Auth):
+    """Remembers a 401, which the MCP client otherwise reports as a generic error."""
+
+    def __init__(self, token: str):
+        self.token, self.refused = token, False
+
+    def auth_flow(self, request: httpx2.Request):
+        request.headers["Authorization"] = f"Bearer {self.token}"
+        response = yield request
+        self.refused = self.refused or response.status_code == 401
+
+
+async def whoami(resource: str, admin_token: str) -> tuple[dict, list[str]]:
+    auth = Bearer(admin_token)
+    try:
+        async with Client(StreamableHttpTransport(resource, auth=auth)) as admin:
+            profile = tool_data(await admin.call_tool("my_profile", {}))
+            teams = tool_data(await admin.call_tool("my_teams", {}))
+    except Exception:
+        # admin can issue a token for a GitHub login it has no person record for, then refuse it.
+        if auth.refused:
+            raise NoPerson from None
+        raise
+    return profile, [t for t in teams.get("teams") or [] if isinstance(t, str)]
 
 
 def page(body: str, status: int = 200) -> HTMLResponse:
@@ -166,20 +192,11 @@ def refusal(message: str, status: int) -> HTMLResponse:
     return response
 
 
-def error(code: str, message: str = "") -> JSONResponse:
-    return JSONResponse({"error": code, "message": message}, STATUS.get(code, 400), headers={"Cache-Control": "no-store"})
-
-
-def web_session(request: Request) -> sessions.Session | None:
+def web_session(request: Request) -> sessions.Session:
     """Only a browser session cookie counts here, never a key, so a key cannot manage keys."""
-    token = request.cookies.get(sessions.WEB_COOKIE)
-    if not token or "authorization" in request.headers:
-        return None
-    try:
-        session = sessions.authenticate(request.app.state.board.db, token)
-    except BoardError:
-        return None
-    return session if session.kind == "web" else None
+    if "authorization" in request.headers:
+        raise BoardError("unauthorized")
+    return cookie_session(request, sessions.WEB_COOKIE, "web")
 
 
 HOME = """<p>Logged in as <strong>{name}</strong>.</p>
@@ -234,21 +251,74 @@ def key_json(row) -> dict:
     return {k: row[k] for k in ("id", "label", "created_at", "expires_at", "last_seen_at")}
 
 
+async def home(request: Request) -> Response:
+    try:
+        session = web_session(request)
+    except BoardError:
+        return page('<p><a href="/login">Log in</a></p>')
+    return page(HOME.format(name=html.escape(session.account_name)))
+
+
+async def app_js(_request: Request) -> Response:
+    return Response(APP_JS, media_type="text/javascript", headers={"X-Content-Type-Options": "nosniff"})
+
+
+@endpoint(write=True)
+async def logout(request: Request) -> Response:
+    try:
+        sessions.revoke(request.app.state.board.db, web_session(request).id)
+    except BoardError:
+        pass
+    response = RedirectResponse("/", 303)
+    response.delete_cookie(sessions.WEB_COOKIE, path="/", secure=True, httponly=True, samesite="lax")
+    return response
+
+
+@endpoint(write=False)
+async def list_keys(request: Request) -> JSONResponse:
+    session = web_session(request)
+    rows = request.app.state.board.db.conn.execute(
+        """SELECT * FROM sessions WHERE account_id = ? AND kind = 'key' AND revoked_at IS NULL AND expires_at > ?
+           ORDER BY created_at""",
+        (session.account_id, ts(now())),
+    ).fetchall()
+    return JSONResponse({"keys": [key_json(r) for r in rows]})
+
+
+@endpoint(write=True)
+async def create_key(request: Request) -> JSONResponse:
+    session = web_session(request)
+    try:
+        body = await request.json()
+    except ValueError:
+        raise BoardError("bad_request", "body must be JSON") from None
+    label, days = (body.get("label"), body.get("days", 30)) if isinstance(body, dict) else (None, None)
+    if not isinstance(label, str) or label.startswith("web-"):
+        raise BoardError("bad_request", "label must be a string not starting with web-")
+    if type(days) is not int or not 0 < days <= sessions.MAX_LIFETIME.days:
+        raise BoardError("bad_request", f"days must be a whole number from 1 to {sessions.MAX_LIFETIME.days}")
+    db = request.app.state.board.db
+    key, token = sessions.create_key(db, session.account_id, label, timedelta(days=days))
+    row = db.conn.execute("SELECT * FROM sessions WHERE id = ?", (key.id,)).fetchone()
+    return JSONResponse({**key_json(row), "token": token}, 201, headers={"Cache-Control": "no-store"})
+
+
+@endpoint(write=True)
+async def revoke_key(request: Request) -> JSONResponse:
+    session = web_session(request)
+    db = request.app.state.board.db
+    key_id = request.path_params["id"]
+    if not db.conn.execute(
+        "SELECT 1 FROM sessions WHERE id = ? AND account_id = ? AND kind = 'key' AND revoked_at IS NULL",
+        (key_id, session.account_id),
+    ).fetchone():
+        raise BoardError("not_found", f"no such key {key_id!r}")
+    sessions.revoke(db, key_id)
+    return JSONResponse({"revoked": key_id})
+
+
 def routes(config: "Config") -> list[Route]:
     admin = Admin(config)
-    origin = admin.base_url
-
-    def same_origin(request: Request) -> bool:
-        return request.headers.get("origin") == origin
-
-    async def home(request: Request) -> Response:
-        session = web_session(request)
-        if session is None:
-            return page('<p><a href="/login">Log in</a></p>')
-        return page(HOME.format(name=html.escape(session.account_name)))
-
-    async def app_js(_request: Request) -> Response:
-        return Response(APP_JS, media_type="text/javascript", headers={"X-Content-Type-Options": "nosniff"})
 
     async def login(_request: Request) -> Response:
         try:
@@ -289,15 +359,22 @@ def routes(config: "Config") -> list[Route]:
                     admin.forget()
                 log.warning("admin token exchange failed with %s", response.status_code)
                 return refusal("admin did not log you in. Log in again.", 502)
-            who = await whoami(admin.resource, response.json()["access_token"])
+            profile, teams = await whoami(admin.resource, response.json()["access_token"])
+        except NoPerson:
+            return refusal("admin has no person record for this login.", 403)
         except Exception as e:  # the admin token must never reach a log or a page
             log.warning("admin login failed: %s", type(e).__name__)
             return refusal("Could not ask admin who you are. Log in again.", 502)
-        if who is None:
+        public_id = profile.get("public_id")
+        if not isinstance(public_id, str):
             return refusal("admin has no profile for you.", 403)
-        public_id, name, teams = who
+        if not may_log_in(profile):
+            lifecycle = profile.get("lifecycle") or "unknown"
+            return refusal(f"Only onboarding or active people may log in; admin lists you as {lifecycle}.", 403)
         db = request.app.state.board.db
-        account = sessions.upsert_account(db, public_id, name, teams)
+        account = sessions.upsert_account(
+            db, public_id, display_name(profile) or public_id, teams, lifecycle=profile["lifecycle"]
+        )
         if account.disabled:
             return refusal("This account is disabled.", 403)
         (n,) = db.conn.execute(
@@ -311,66 +388,6 @@ def routes(config: "Config") -> list[Route]:
             path="/", secure=True, httponly=True, samesite="lax",
         )
         return done
-
-    async def logout(request: Request) -> Response:
-        if not same_origin(request):
-            return error("forbidden", "cross-origin request")
-        session = web_session(request)
-        if session is not None:
-            sessions.revoke(request.app.state.board.db, session.id)
-        response = RedirectResponse("/", 303)
-        response.delete_cookie(sessions.WEB_COOKIE, path="/", secure=True, httponly=True, samesite="lax")
-        return response
-
-    async def list_keys(request: Request) -> Response:
-        session = web_session(request)
-        if session is None:
-            return error("unauthorized")
-        rows = request.app.state.board.db.conn.execute(
-            """SELECT * FROM sessions WHERE account_id = ? AND kind = 'key' AND revoked_at IS NULL AND expires_at > ?
-               ORDER BY created_at""",
-            (session.account_id, ts(now())),
-        ).fetchall()
-        return JSONResponse({"keys": [key_json(r) for r in rows]}, headers={"Cache-Control": "no-store"})
-
-    async def create_key(request: Request) -> Response:
-        if not same_origin(request):
-            return error("forbidden", "cross-origin request")
-        session = web_session(request)
-        if session is None:
-            return error("unauthorized")
-        try:
-            body = await request.json()
-        except ValueError:
-            return error("bad_request", "body must be JSON")
-        label, days = (body.get("label"), body.get("days", 30)) if isinstance(body, dict) else (None, None)
-        if not isinstance(label, str) or label.startswith("web-"):
-            return error("bad_request", "label must be a string not starting with web-")
-        if type(days) is not int or not 0 < days <= sessions.MAX_LIFETIME.days:
-            return error("bad_request", f"days must be a whole number from 1 to {sessions.MAX_LIFETIME.days}")
-        db = request.app.state.board.db
-        try:
-            key, token = sessions.create_key(db, session.account_id, label, timedelta(days=days))
-        except BoardError as e:
-            return error(e.code, str(e))
-        row = db.conn.execute("SELECT * FROM sessions WHERE id = ?", (key.id,)).fetchone()
-        return JSONResponse({**key_json(row), "token": token}, 201, headers={"Cache-Control": "no-store"})
-
-    async def revoke_key(request: Request) -> Response:
-        if not same_origin(request):
-            return error("forbidden", "cross-origin request")
-        session = web_session(request)
-        if session is None:
-            return error("unauthorized")
-        db = request.app.state.board.db
-        key_id = request.path_params["id"]
-        if not db.conn.execute(
-            "SELECT 1 FROM sessions WHERE id = ? AND account_id = ? AND kind = 'key' AND revoked_at IS NULL",
-            (key_id, session.account_id),
-        ).fetchone():
-            return error("not_found")
-        sessions.revoke(db, key_id)
-        return JSONResponse({"revoked": key_id}, headers={"Cache-Control": "no-store"})
 
     return [
         Route("/", home),

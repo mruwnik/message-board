@@ -26,6 +26,7 @@ class Account:
     name: str
     teams: list[str]
     disabled: bool
+    lifecycle: str | None = None
 
 
 @dataclass(frozen=True)
@@ -43,15 +44,18 @@ def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def upsert_account(db: Database, public_id: str, name: str, teams: list[str]) -> Account:
+def upsert_account(
+    db: Database, public_id: str, name: str, teams: list[str], lifecycle: str | None = None
+) -> Account:
     with db.tx() as c:
         c.execute(
-            """INSERT INTO accounts (id, name, teams, created_at) VALUES (?, ?, ?, ?)
-               ON CONFLICT (id) DO UPDATE SET name = excluded.name, teams = excluded.teams""",
-            (public_id, name, json.dumps(teams), ts(now())),
+            """INSERT INTO accounts (id, name, teams, lifecycle, created_at) VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT (id) DO UPDATE SET name = excluded.name, teams = excluded.teams,
+               lifecycle = excluded.lifecycle""",
+            (public_id, name, json.dumps(teams), lifecycle, ts(now())),
         )
         row = c.execute("SELECT * FROM accounts WHERE id = ?", (public_id,)).fetchone()
-    return Account(row["id"], row["name"], json.loads(row["teams"]), bool(row["disabled"]))
+    return Account(row["id"], row["name"], json.loads(row["teams"]), bool(row["disabled"]), row["lifecycle"])
 
 
 def create_session(

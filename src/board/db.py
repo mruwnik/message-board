@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     name TEXT NOT NULL,
     teams TEXT NOT NULL DEFAULT '[]',
     disabled INTEGER NOT NULL DEFAULT 0,
+    lifecycle TEXT,
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sessions (

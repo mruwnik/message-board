@@ -10,9 +10,17 @@ from mcp.server.auth.settings import ClientRegistrationOptions
 PORT = int(sys.argv[1])
 CALLS_FILE = os.environ["STUB_CALLS_FILE"]
 
+
+
+class Provider(InMemoryOAuthProvider):
+    async def verify_token(self, token: str):
+        # Like admin with a GitHub login it has no person record for: the token is issued, then refused.
+        return None if os.environ.get("STUB_UNKNOWN_PERSON") else await super().verify_token(token)
+
+
 mcp = FastMCP(
     "stub-admin",
-    auth=InMemoryOAuthProvider(
+    auth=Provider(
         base_url=f"http://localhost:{PORT}",
         client_registration_options=ClientRegistrationOptions(enabled=True),
     ),
@@ -35,6 +43,7 @@ async def my_profile() -> dict:
         "preferred_name": "Stub Person",
         "email": "stub@example.com",
         "mobile": "+000",
+        **({"lifecycle": os.environ.get("STUB_LIFECYCLE", "active")} if os.environ.get("STUB_LIFECYCLE") != "" else {}),
     }
 
 
