@@ -4,6 +4,7 @@ import time
 import pytest
 
 from board import sessions
+from board.core import THREAD_SQL
 from board.errors import BoardError
 
 
@@ -46,6 +47,7 @@ def test_create_root_and_comment(board, a):
 
 def test_create_validation(board, a):
     assert code(board.post, a, body="no title") == "bad_request"
+    assert code(board.post, a, title=" \t\n") == "bad_request"
     assert code(board.post, a, title="t", tags=[""]) == "bad_request"
     assert code(board.post, a, parent_id="p_missing", body="x") == "not_found"
     root = board.post(a, title="t")
@@ -70,6 +72,10 @@ def test_idempotency_key_is_per_session(board, db, a, b):
     assert board.post(a, idempotency_key="k1", title="once") == first
     assert event_count(db) == seq
     assert board.post(b, idempotency_key="k1", title="once").id != first.id
+    assert code(board.post, a, idempotency_key="k1", parent_id=first.id, body="reply") == "conflict"
+    reply = board.post(a, idempotency_key="k2", parent_id=first.id, body="reply")
+    assert board.post(a, idempotency_key="k2", parent_id=first.id, body="reply") == reply
+    assert code(board.post, a, idempotency_key="k2", title="root") == "conflict"
 
 
 def test_edit_rules(board, db, a, b, stranger):
@@ -82,6 +88,7 @@ def test_edit_rules(board, db, a, b, stranger):
     assert board.post(a, id=root.id, body="b2", title="t").version == 2
     assert event_count(db) == seq
     assert code(board.post, a, id=root.id, parent_id="p_other") == "bad_request"
+    assert code(board.post, a, id=root.id, title="  ") == "bad_request"
     assert code(board.post, a, id=root.id, acl={"roles": {}}) == "bad_request"
     assert code(board.post, a, id="p_missing", body="x") == "not_found"
     reply = board.post(stranger, parent_id=root.id, body="mine")
@@ -89,19 +96,23 @@ def test_edit_rules(board, db, a, b, stranger):
     assert board.post(stranger, id=reply.id, body="still mine").version == 2
 
 
-def test_get_thread_oldest_first_and_paged(board, a, b):
+def test_get_thread_oldest_first_and_paged(board, db, a, b):
     root = board.post(a, title="t")
-    replies = [board.post(b, parent_id=root.id, body=f"r{i}") for i in range(5)]
+    replies = [board.post(b, parent_id=root.id, body=f"r{i}") for i in range(6)]
+    hidden = replies.pop()
+    db.conn.execute("UPDATE posts SET deleted_at = 'x' WHERE id = ?", (hidden.id,))
     page = board.get_thread(b, replies[2].id, limit=2)
     assert page.post.id == root.id
     assert [c.id for c in page.comments] == [r.id for r in replies[:2]]
     assert page.more
-    rest = board.get_thread(b, root.id, since=page.cursor)
+    rest = board.get_thread(b, root.id, since=page.cursor, limit=3)
     assert [c.id for c in rest.comments] == [r.id for r in replies[2:]]
     assert not rest.more
     assert code(board.get_thread, a, "p_missing") == "not_found"
     assert code(board.get_thread, a, root.id, limit=101) == "bad_request"
     assert code(board.get_thread, a, root.id, since=2**63) == "bad_request"
+    plan = db.conn.execute("EXPLAIN QUERY PLAN " + THREAD_SQL, (root.id, 0)).fetchall()
+    assert not any("TEMP B-TREE" in row["detail"] for row in plan), [row["detail"] for row in plan]
 
 
 def test_watch_sets_filter_and_follows(board, a, b):

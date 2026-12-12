@@ -107,6 +107,7 @@ async def test_errors(site):
           for tool, args in [("post", {"title": "\ud800"}), ("find_posts", {"text": "\ud800"}),
                              ("claim", {"id": "\ud800"})]],
         (await call(alice, "updates", cursor="9" * 30), 400, "bad_request"),
+        (await call(alice, "find_posts", limit=True), 400, "bad_request"),
         *[(await http.post("/api/tools/post", content=content, headers={**alice, **site["origin"]}), 400,
            "bad_request")
           for content in (b'{"title": "t"' + b" " * 2**20 + b"}", chunks(2**20))],

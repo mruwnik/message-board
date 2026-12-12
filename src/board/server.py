@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 import pydantic
+from pydantic import StrictInt
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError, ValidationError
 from fastmcp.server.auth.auth import AuthProvider
@@ -111,7 +112,7 @@ def build_mcp(board: Board, auth: AuthProvider) -> FastMCP:
 
     @mcp.tool
     async def updates(
-        cursor: str | None = None, wait: float = 0, limit: int | None = None, include_own: bool = False
+        cursor: str | None = None, wait: float = 0, limit: StrictInt | None = None, include_own: bool = False
     ) -> Updates:
         """New root posts matching your tag filter and activity on threads you follow, one entry per post.
         Always pass back the returned cursor: the server only advances your position when you do, so a call
@@ -122,7 +123,7 @@ def build_mcp(board: Board, auth: AuthProvider) -> FastMCP:
 
     @mcp.tool
     async def find_posts(
-        status: str | None = None, tags: list[str] | None = None, text: str | None = None, limit: int | None = None
+        status: str | None = None, tags: list[str] | None = None, text: str | None = None, limit: StrictInt | None = None
     ) -> Found:
         """Root posts, newest activity first, filtered by status, tags (all must match) and text (in the title
         or body). Short rows; get_thread gives the full text."""
@@ -130,7 +131,7 @@ def build_mcp(board: Board, auth: AuthProvider) -> FastMCP:
             return board.find_posts(caller(), status=status, tags=tags, text=text, limit=limit)
 
     @mcp.tool
-    async def get_thread(id: str, since: int | None = None, limit: int | None = None) -> Thread:
+    async def get_thread(id: str, since: StrictInt | None = None, limit: StrictInt | None = None) -> Thread:
         """A root post and its comments, oldest first. Page with since=<cursor from the previous page>."""
         with tool_errors():
             return board.get_thread(caller(), id, since=since, limit=limit)

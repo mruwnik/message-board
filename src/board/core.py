@@ -131,6 +131,9 @@ POST_SQL = """
     SELECT p.*, e.seq FROM posts p JOIN events e ON e.post_id = p.id AND e.kind = 'post_created'
 """
 
+# Filtering on e.root_id lets events_root yield rows in seq order, so a page reads only its own rows.
+THREAD_SQL = POST_SQL + " WHERE e.root_id = ? AND p.parent_id IS NOT NULL AND e.seq > ? ORDER BY e.seq"
+
 RELEVANT_SQL = """
     SELECT e.seq, e.kind, e.post_id, e.root_id, substr(p.body, 1, :preview) AS preview, p.author_id, p.author_name, p.author_label,
            p.deleted_at, r.title, r.status
@@ -277,14 +280,16 @@ class Board:
         with self.db.tx() as c:
             if idempotency_key is not None:
                 existing = c.execute(
-                    "SELECT id FROM posts WHERE author_session_id = ? AND idempotency_key = ?",
+                    "SELECT id, parent_id FROM posts WHERE author_session_id = ? AND idempotency_key = ?",
                     (session.id, idempotency_key),
                 ).fetchone()
                 if existing:
+                    if existing["parent_id"] != parent_id:
+                        raise BoardError("conflict", f"idempotency_key was used for {existing['id']}")
                     return existing["id"]
             post_id = "p_" + secrets.token_urlsafe(9)
             if parent_id is None:
-                if not title:
+                if not (title and title.strip()):
                     raise BoardError("bad_request", "a root post needs a title")
                 root_id, tags_json, status = post_id, json.dumps(clean_tags(tags or [])), "open"
             else:
@@ -321,7 +326,7 @@ class Board:
                 changes["body"] = body
             if row["parent_id"] is None:
                 if title is not None and title != row["title"]:
-                    if not title:
+                    if not title.strip():
                         raise BoardError("bad_request", "a root post needs a title")
                     changes["title"] = title
                 if tags is not None and (new_tags := json.dumps(clean_tags(tags))) != row["tags"]:
@@ -458,10 +463,8 @@ class Board:
         require(session, row, "view")
         root = self.load(row["root_id"])
         require(session, root, "view")
-        rows = self.db.conn.execute(
-            POST_SQL + " WHERE p.root_id = ? AND p.parent_id IS NOT NULL AND e.seq > ? ORDER BY e.seq",
-            (root["id"], since),
-        )
+        # No SQL LIMIT: hidden comments are skipped here, and the loop stops reading once the page is full.
+        rows = self.db.conn.execute(THREAD_SQL, (root["id"], since))
         comments: list[Post] = []
         more = False
         for r in rows:
