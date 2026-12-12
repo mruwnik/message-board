@@ -67,6 +67,7 @@ source = { editable = "." }
 dependencies = [
     { name = "fastmcp" },
     { name = "httpx" },
+    { name = "httpx2" },
     { name = "uvicorn" },
 ]
 
@@ -80,6 +81,7 @@ dev = [
 requires-dist = [
     { name = "fastmcp", specifier = ">=4.2.9" },
     { name = "httpx", specifier = ">=0.29.0" },
+    { name = "httpx2", specifier = ">=2.18.1" },
     { name = "uvicorn", specifier = ">=0.56.0" },
 ]
 
