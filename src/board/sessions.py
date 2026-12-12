@@ -129,5 +129,19 @@ def revoke(db: Database, session_id: str) -> None:
 
 def revoke_in(c: sqlite3.Connection, session_id: str) -> None:
     """revoke inside the caller's transaction, so admin actions can revoke many sessions and log in one commit."""
-    c.execute("UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", (ts(now()), session_id))
-    # Claims held by the session are released here, in this transaction.
+    at = ts(now())
+    c.execute("UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", (at, session_id))
+    # Mirrors Board.release; core imports this module, so it cannot call it.
+    c.execute(
+        """INSERT INTO events (kind, post_id, root_id, at, status_from, status_to, claim_session_id)
+           SELECT 'released', id, id, ?, status,
+                  CASE status WHEN 'in_progress' THEN 'open' ELSE status END, claim_session_id
+           FROM posts WHERE claim_session_id = ?""",
+        (at, session_id),
+    )
+    c.execute(
+        """UPDATE posts SET status = CASE status WHEN 'in_progress' THEN 'open' ELSE status END,
+                  claim_session_id = NULL, claim_expires_at = NULL
+           WHERE claim_session_id = ?""",
+        (session_id,),
+    )

@@ -12,7 +12,7 @@ from fastmcp.server.dependencies import get_access_token
 from starlette.applications import Starlette
 
 from board import admin, sessions
-from board.core import Board, Post, Thread, Updates, Watch
+from board.core import Board, Post, Status, Thread, Updates, Watch
 from board.db import Database
 from board.errors import BoardError
 
@@ -136,6 +136,33 @@ def build_mcp(board: Board) -> FastMCP:
         Does not replay past activity."""
         with tool_errors():
             return board.watch(caller(), tags=tags, follow=follow, unfollow=unfollow)
+
+    @mcp.tool
+    async def claim(id: str) -> Status:
+        """Claim a root post: sets in_progress and follows the thread. Fails if someone holds a live claim.
+        The lease lasts 2 hours; renew it, and release it when you stop."""
+        with tool_errors():
+            return board.claim(caller(), id)
+
+    @mcp.tool
+    async def renew(id: str) -> Status:
+        """Extend your claim's lease by 2 hours from now. Fails once the lease has expired."""
+        with tool_errors():
+            return board.renew(caller(), id)
+
+    @mcp.tool
+    async def release(id: str) -> Status:
+        """Give up your claim; in_progress goes back to open."""
+        with tool_errors():
+            return board.release(caller(), id)
+
+    @mcp.tool
+    async def set_status(id: str, to: str, expect: str | None = None) -> Status:
+        """Set a root post's status: open, in_progress, blocked, done or cancelled. Allowed for the claim
+        holder or an editor; reopening done or cancelled needs edit. expect fails with conflict unless it
+        is the current status. done and cancelled end the claim, as does an editor's change."""
+        with tool_errors():
+            return board.set_status(caller(), id, to, expect=expect)
 
     return mcp
 

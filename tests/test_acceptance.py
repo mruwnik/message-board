@@ -124,7 +124,7 @@ async def test_over_http(tmp_path):
                 await Remote(client_a).call("get_thread", id="p_missing")
             assert e.value.code == "not_found"
             tools = {t.name: t for t in await client_a.list_tools()}
-            assert set(tools) == {"post", "updates", "get_thread", "watch"}
+            assert set(tools) == {"post", "updates", "get_thread", "watch", "claim", "renew", "release", "set_status"}
             assert all(t.output_schema for t in tools.values())
         # The fastmcp client reports a 401 as a generic error, so check the status directly.
         async with httpx.AsyncClient() as http:

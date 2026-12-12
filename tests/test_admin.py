@@ -210,3 +210,19 @@ async def test_ending_the_admin_session(env):
     assert env.revoked(admin_id) is not None
     assert env.log()[-1] == ("per_admin", admin_id, "session_end", None)
     error(await env.admin("GET", "/admin/api/sessions", token), 401, "unauthorized")
+
+
+@pytest.mark.anyio
+async def test_disable_releases_the_accounts_claims(env):
+    token = await env.admin_token()
+    board = Board(env.db)
+    bob, _ = env.session("per_bob", kind="key")
+    author, _ = env.session("per_admin", kind="key")
+    root = board.post(author, title="t")
+    board.claim(bob, root.id)
+    response = await env.admin("POST", "/admin/api/accounts/per_bob/disable", token)
+    assert response.status_code == 200
+    row = env.db.conn.execute("SELECT status, claim_session_id FROM posts WHERE id = ?", (root.id,)).fetchone()
+    assert tuple(row) == ("open", None)
+    (kind,) = env.db.conn.execute("SELECT kind FROM events ORDER BY seq DESC LIMIT 1").fetchone()
+    assert kind == "released"

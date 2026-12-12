@@ -4,9 +4,10 @@ import secrets
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any, Literal
 
-from board.db import Database, now, ts
+from board.db import Database, now, parse_ts, ts
 from board.errors import BoardError
 from board.sessions import Session, live_session
 
@@ -16,6 +17,9 @@ DEFAULT_LIMIT = 20
 MAX_LIMIT = 100
 MAX_WAIT = 50
 PREVIEW_CHARS = 200
+LEASE = timedelta(hours=2)
+STATUSES = ("open", "in_progress", "blocked", "done", "cancelled")
+CLOSED = ("done", "cancelled")
 
 
 def role_of(session: Session, post: Mapping[str, Any]) -> Role | None:
@@ -77,6 +81,13 @@ class Entry:
     preview: str
     last_seq: int
     kinds: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Status:
+    id: str
+    status: str
+    lease_expires_at: str | None
 
 
 @dataclass
@@ -247,14 +258,118 @@ class Board:
             self._event(c, session, "edited", post_id, row["root_id"], at, version=row["version"] + 1)
         return post_id
 
-    def _event(self, c: sqlite3.Connection, session: Session, kind: str, post_id: str, root_id: str, at: str,
-               **facts: Any) -> None:
+    def _event(self, c: sqlite3.Connection, session: Session | None, kind: str, post_id: str, root_id: str,
+               at: str, **facts: Any) -> None:
         cols = ", ".join(facts)
         c.execute(
             f"""INSERT INTO events (kind, post_id, root_id, actor_account_id, actor_session_id, at, {cols})
                 VALUES (?, ?, ?, ?, ?, ?, {", ".join("?" * len(facts))})""",
-            (kind, post_id, root_id, session.account_id, session.id, at, *facts.values()),
+            (kind, post_id, root_id, session and session.account_id, session and session.id, at, *facts.values()),
         )
+
+    def _root(self, session: Session, id: str, role: Role) -> sqlite3.Row:
+        row = self.load(id)
+        require(session, row, role)
+        if row["parent_id"] is not None:
+            raise BoardError("bad_request", "claims and status are on root posts; use root_id")
+        return row
+
+    def _expire(self, c: sqlite3.Connection, at: str, post_id: str | None = None) -> None:
+        """The only place a lease ends by time: the sweep, and every claim operation before it looks."""
+        rows = c.execute(
+            "SELECT id, status, claim_session_id FROM posts WHERE claim_session_id IS NOT NULL"
+            " AND claim_expires_at <= ? AND (? IS NULL OR id = ?)",
+            (at, post_id, post_id),
+        ).fetchall()
+        for r in rows:
+            to = "open" if r["status"] == "in_progress" else r["status"]
+            c.execute("UPDATE posts SET status = ?, claim_session_id = NULL, claim_expires_at = NULL WHERE id = ?",
+                      (to, r["id"]))
+            self._event(c, None, "lease_expired", r["id"], r["id"], at,
+                        status_from=r["status"], status_to=to, claim_session_id=r["claim_session_id"])
+
+    def _held(self, session: Session, id: str) -> tuple[sqlite3.Row, str]:
+        row = self._root(session, id, "claim")
+        at = ts(now())
+        if row["claim_session_id"] != session.id:
+            raise BoardError("conflict", "you do not hold the claim")
+        if row["claim_expires_at"] <= at:
+            raise BoardError("conflict", "your lease has expired")
+        return row, at
+
+    def claim(self, session: Session, id: str) -> Status:
+        session = live_session(self.db, session.id)
+        with self.db.tx() as c:
+            row = self._root(session, id, "claim")
+            at = now()
+            self._expire(c, ts(at), row["id"])
+            row = self.load(row["id"])
+            if row["claim_session_id"] is not None:
+                raise BoardError("conflict", f"claimed until {row['claim_expires_at']}")
+            if row["status"] in CLOSED:
+                raise BoardError("conflict", f"post is {row['status']}")
+            expires = ts(at + LEASE)
+            c.execute("UPDATE posts SET status = 'in_progress', claim_session_id = ?, claim_expires_at = ? WHERE id = ?",
+                      (session.id, expires, row["id"]))
+            self._event(c, session, "claimed", row["id"], row["id"], ts(at),
+                        status_from=row["status"], status_to="in_progress", claim_session_id=session.id)
+            add_follow(c, session.id, row["id"])
+        return Status(row["id"], "in_progress", expires)
+
+    def renew(self, session: Session, id: str) -> Status:
+        session = live_session(self.db, session.id)
+        with self.db.tx() as c:
+            row, at = self._held(session, id)
+            expires = ts(parse_ts(at) + LEASE)
+            c.execute("UPDATE posts SET claim_expires_at = ? WHERE id = ?", (expires, row["id"]))
+        return Status(row["id"], row["status"], expires)
+
+    def release(self, session: Session, id: str) -> Status:
+        session = live_session(self.db, session.id)
+        with self.db.tx() as c:
+            row, at = self._held(session, id)
+            to = "open" if row["status"] == "in_progress" else row["status"]
+            c.execute("UPDATE posts SET status = ?, claim_session_id = NULL, claim_expires_at = NULL WHERE id = ?",
+                      (to, row["id"]))
+            self._event(c, session, "released", row["id"], row["id"], at,
+                        status_from=row["status"], status_to=to, claim_session_id=session.id)
+        return Status(row["id"], to, None)
+
+    def set_status(self, session: Session, id: str, to: str, expect: str | None = None) -> Status:
+        session = live_session(self.db, session.id)
+        if to not in STATUSES or expect not in (None, *STATUSES):
+            raise BoardError("bad_request", f"status must be one of {', '.join(STATUSES)}")
+        with self.db.tx() as c:
+            row = self._root(session, id, "view")
+            editor = ROLES.index(role_of(session, row)) >= ROLES.index("edit")
+            at = ts(now())
+            if row["claim_session_id"] == session.id and row["claim_expires_at"] > at:
+                require(session, row, "claim")
+            elif editor:
+                self._expire(c, at, row["id"])
+                row = self.load(row["id"])
+            elif row["claim_session_id"] == session.id:
+                raise BoardError("conflict", "your lease has expired")
+            else:
+                raise BoardError("forbidden", "needs edit, or the claim")
+            if expect is not None and expect != row["status"]:
+                raise BoardError("conflict", f"status is {row['status']}")
+            if row["status"] in CLOSED and to != row["status"] and not editor:
+                raise BoardError("forbidden", "reopening needs edit")
+            holder = row["claim_session_id"]
+            if to == row["status"]:
+                return Status(row["id"], to, row["claim_expires_at"] if holder == session.id else None)
+            keep = holder == session.id and to not in CLOSED
+            self._event(c, session, "status_changed", row["id"], row["id"], at,
+                        status_from=row["status"], status_to=to)
+            if holder is not None and not keep:
+                self._event(c, session, "released", row["id"], row["id"], at,
+                            status_from=to, status_to=to, claim_session_id=holder)
+            c.execute(
+                "UPDATE posts SET status = ?, claim_session_id = ?, claim_expires_at = ? WHERE id = ?",
+                (to, holder if keep else None, row["claim_expires_at"] if keep else None, row["id"]),
+            )
+        return Status(row["id"], to, row["claim_expires_at"] if keep else None)
 
     def get_thread(self, session: Session, id: str, since: int | None = None, limit: int | None = None) -> Thread:
         session = live_session(self.db, session.id)
@@ -373,4 +488,6 @@ class Board:
         return Updates(list(entries.values()), str(cursor), more)
 
     def sweep(self) -> None:
-        """Run once a minute by the server; lease expiry belongs here."""
+        """Run once a minute by the server."""
+        with self.db.tx() as c:
+            self._expire(c, ts(now()))
