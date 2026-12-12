@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 import pydantic
 from pydantic import StrictInt
@@ -47,10 +48,16 @@ class Config:
         def items(name: str) -> tuple[str, ...]:
             return tuple(x.strip() for x in os.environ.get(name, "").split(",") if x.strip())
 
+        base_url = os.environ.get("BOARD_BASE_URL", cls.base_url)
+        admin_url = os.environ.get("BOARD_ADMIN_URL")
+        # The staging default is for local runs; a public board falling back to it would take prod logins from
+        # staging's people records without any error.
+        if not admin_url and urlsplit(base_url).hostname not in oauth.LOOPBACK:
+            raise SystemExit(f"BOARD_ADMIN_URL must be set when BOARD_BASE_URL ({base_url}) is not on loopback")
         return cls(
             db_path=os.environ.get("BOARD_DB", "board.db"),
-            base_url=os.environ.get("BOARD_BASE_URL", cls.base_url),
-            admin_url=os.environ.get("BOARD_ADMIN_URL", cls.admin_url),
+            base_url=base_url,
+            admin_url=admin_url or cls.admin_url,
             client_id=os.environ.get("BOARD_CLIENT_ID", ""),
             state_path=os.environ.get("BOARD_STATE", cls.state_path),
             admin_account_ids=items("BOARD_ADMIN_ACCOUNTS"),

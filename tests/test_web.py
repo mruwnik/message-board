@@ -271,3 +271,23 @@ async def test_keys(config):
         assert (await http.get("/api/keys", headers=cookie)).json()["keys"] == []
         response = await http.post(f"{http.base_url}/mcp", headers={"Authorization": f"Bearer {key['token']}"}, json={})
         assert response.status_code == 401
+
+
+@pytest.mark.parametrize("env, starts", [
+    ({}, True),
+    ({"BOARD_BASE_URL": "http://127.0.0.1:9000"}, True),
+    ({"BOARD_BASE_URL": "https://board.example"}, False),
+    ({"BOARD_BASE_URL": "https://board.example", "BOARD_ADMIN_URL": ""}, False),
+    ({"BOARD_BASE_URL": "https://board.example", "BOARD_ADMIN_URL": "https://admin.example"}, True),
+])
+def test_a_public_board_must_name_its_admin(monkeypatch, env, starts):
+    """Otherwise a deploy that forgot BOARD_ADMIN_URL would quietly take its logins from staging."""
+    for name in ("BOARD_BASE_URL", "BOARD_ADMIN_URL"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    if starts:
+        assert Config.from_env().admin_url == (env.get("BOARD_ADMIN_URL") or Config.admin_url)
+    else:
+        with pytest.raises(SystemExit, match="BOARD_ADMIN_URL"):
+            Config.from_env()
