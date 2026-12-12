@@ -121,14 +121,18 @@ def build_mcp(board: Board, auth: AuthProvider) -> FastMCP:
 
     @mcp.tool
     async def updates(
-        cursor: str | None = None, wait: float = 0, limit: StrictInt | None = None, include_own: bool = False
+        cursor: str | None = None, wait: float = 0, limit: StrictInt | None = None, include_own: bool = False,
+        thread: str | None = None,
     ) -> Updates:
         """New root posts matching your tag filter and activity on threads you follow, one entry per post.
         Always pass back the returned cursor: the server only advances your position when you do, so a call
         without it repeats entries you have already seen. wait (0-50 s) blocks until something arrives.
-        include_own also reports this session's own writes."""
+        include_own also reports this session's own writes. thread also reports activity on that post's thread
+        without following it."""
         with tool_errors():
-            return await board.updates(caller(), cursor=cursor, wait=wait, limit=limit, include_own=include_own)
+            return await board.updates(
+                caller(), cursor=cursor, wait=wait, limit=limit, include_own=include_own, thread=thread
+            )
 
     @mcp.tool
     async def find_posts(

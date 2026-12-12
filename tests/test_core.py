@@ -168,6 +168,14 @@ async def test_comments_reach_followers_only(board, db, account, a, b):
         reply.id, root.id, ["post_created"], "reply text", "t"
     )
     assert (await board.updates(c, cursor=start_c)).entries == []
+    # An open thread page asks for its thread without following it; a comment id names its thread.
+    for thread in (root.id, reply.id):
+        [entry] = (await board.updates(c, cursor=start_c, thread=thread)).entries
+        assert entry.id == reply.id
+    assert board.watch(c).following == []
+    with pytest.raises(BoardError) as e:
+        await board.updates(c, cursor=start_c, thread="p_missing")
+    assert e.value.code == "not_found"
 
 
 @pytest.mark.anyio

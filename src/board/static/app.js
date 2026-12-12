@@ -279,8 +279,9 @@ function threadView() {
     });
   });
 
-  // null means "check anyway"; the URL may name a comment, so match on the loaded root.
-  return {load: () => run(load), refresh: (entries) => !root || !entries || entries.some((e) => e.root_id === root.id) ? load(true) : undefined};
+  // null means "check anyway"; the URL may name a comment, so match on the loaded root. thread makes updates
+  // report this thread even when the session does not follow it.
+  return {thread: id, load: () => run(load), refresh: (entries) => !root || !entries || entries.some((e) => e.root_id === root.id) ? load(true) : undefined};
 }
 
 // Keys
@@ -324,7 +325,7 @@ async function listen(view) {
   let backoff = 1000;
   for (;;) {
     try {
-      const got = await tool("updates", cursor === null ? {wait: 0} : {cursor, wait: 25, include_own: true});
+      const got = await tool("updates", cursor === null ? {wait: 0} : {cursor, wait: 25, include_own: true, thread: view.thread});
       const first = cursor === null;
       cursor = got.cursor;
       backoff = 1000;
@@ -341,6 +342,7 @@ async function listen(view) {
 const view = {posts: postsView, thread: threadView, keys: keysView}[app.dataset.view]();
 if (view) {
   listen(view);
-  // updates only reports new posts and followed threads, so catch up on the rest when the tab comes back.
+  // updates only reports new posts, followed threads and the open one, so catch up on the rest when the tab
+  // comes back.
   document.addEventListener("visibilitychange", () => { if (!document.hidden) run(() => view.refresh(null)); });
 }

@@ -141,7 +141,8 @@ RELEVANT_SQL = """
     WHERE e.seq > :start AND e.seq <= :latest
       AND (:own OR e.actor_session_id IS NOT :sid)
       AND (
-        EXISTS (SELECT 1 FROM follows f WHERE f.session_id = :sid AND f.root_id = e.root_id AND e.seq > f.since_seq)
+        e.root_id = :thread
+        OR EXISTS (SELECT 1 FROM follows f WHERE f.session_id = :sid AND f.root_id = e.root_id AND e.seq > f.since_seq)
         OR (e.kind = 'post_created' AND e.post_id = e.root_id AND (
             NOT EXISTS (SELECT 1 FROM filters WHERE session_id = :sid)
             OR EXISTS (SELECT 1 FROM json_each(e.tags) t
@@ -550,10 +551,14 @@ class Board:
 
     async def updates(
         self, session: Session, cursor: str | None = None, wait: float = 0, limit: int | None = None,
-        include_own: bool = False,
+        include_own: bool = False, thread: str | None = None,
     ) -> Updates:
         session = live_session(self.db, session.id)
         limit = check_limit(limit)
+        if thread is not None:
+            row = self.load(thread)
+            require(session, row, "view")
+            thread = row["root_id"]
         if not 0 <= wait <= MAX_WAIT:
             raise BoardError("bad_request", f"wait must be 0 to {MAX_WAIT} seconds")
         if cursor is None:
@@ -570,7 +575,7 @@ class Board:
             while True:
                 # Cleared before reading, so a commit after the read still wakes us.
                 woken.clear()
-                result = self._read(session.id, start, limit, include_own)
+                result = self._read(session.id, start, limit, include_own, thread)
                 remaining = deadline - loop.time()
                 if result.entries or remaining <= 0:
                     return result
@@ -580,11 +585,11 @@ class Board:
                 except TimeoutError:
                     pass
 
-    def _read(self, session_id: str, start: int, limit: int, include_own: bool) -> Updates:
+    def _read(self, session_id: str, start: int, limit: int, include_own: bool, thread: str | None) -> Updates:
         session = live_session(self.db, session_id)
         latest = self.db.latest_seq()
         rows = self.db.conn.execute(RELEVANT_SQL, {"start": start, "latest": latest, "sid": session.id, "own": include_own,
-                                                     "preview": PREVIEW_CHARS})
+                                                     "thread": thread, "preview": PREVIEW_CHARS})
         entries: dict[str, Entry] = {}
         cursor, more = latest, False
         for r in rows:
