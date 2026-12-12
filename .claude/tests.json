@@ -1,0 +1,1 @@
+{ "suites": { "unit": { "argv": ["uv", "run", "pytest"], "runner": "pytest", "timeoutMs": 300000 } } }

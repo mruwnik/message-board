@@ -1,0 +1,8 @@
+__pycache__/
+*.py[oc]
+.venv
+.state/
+*.db
+*.db-wal
+*.db-shm
+.claude/live-tests/

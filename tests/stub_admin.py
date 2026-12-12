@@ -1,0 +1,45 @@
+"""A local stand-in for admin: fastmcp's in-memory OAuth (auto-approves) plus my_profile and my_teams."""
+
+import os
+import sys
+
+from fastmcp import FastMCP
+from fastmcp.server.auth.providers.in_memory import InMemoryOAuthProvider
+from mcp.server.auth.settings import ClientRegistrationOptions
+
+PORT = int(sys.argv[1])
+CALLS_FILE = os.environ["STUB_CALLS_FILE"]
+
+mcp = FastMCP(
+    "stub-admin",
+    auth=InMemoryOAuthProvider(
+        base_url=f"http://localhost:{PORT}",
+        client_registration_options=ClientRegistrationOptions(enabled=True),
+    ),
+)
+
+
+def count_call(name: str) -> None:
+    with open(CALLS_FILE, "a") as f:
+        f.write(name + "\n")
+
+
+@mcp.tool
+async def my_profile() -> dict:
+    count_call("my_profile")
+    return {
+        "public_id": "per_stub123",
+        "github_name": "stub-gh",
+        "preferred_name": "Stub Person",
+        "email": "stub@example.com",
+        "mobile": "+000",
+    }
+
+
+@mcp.tool
+async def my_teams() -> dict:
+    count_call("my_teams")
+    return {"count": 2, "teams": ["core", "agents"]}
+
+
+mcp.run(transport="http", host="localhost", port=PORT, log_level="warning")
