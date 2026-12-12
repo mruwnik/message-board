@@ -69,10 +69,7 @@ def create_session(
     session_id = "ses_" + secrets.token_urlsafe(12)
     created = now()
     with db.tx() as c:
-        if c.execute(
-            "SELECT 1 FROM sessions WHERE account_id = ? AND label = ? AND revoked_at IS NULL AND expires_at > ?",
-            (account_id, label, ts(created)),
-        ).fetchone():
+        if label_taken(c, account_id, label):
             raise BoardError("conflict", f"label {label!r} is in use by a live session")
         c.execute(
             """INSERT INTO sessions (id, account_id, label, kind, token_hash, created_at, expires_at)
@@ -85,6 +82,13 @@ def create_session(
             (session_id,),
         )
     return live_session(db, session_id), token
+
+
+def label_taken(c: sqlite3.Connection, account_id: str, label: str) -> bool:
+    return c.execute(
+        "SELECT 1 FROM sessions WHERE account_id = ? AND label = ? AND revoked_at IS NULL AND expires_at > ?",
+        (account_id, label, ts(now())),
+    ).fetchone() is not None
 
 
 def create_key(db: Database, account_id: str, label: str, lifetime: timedelta = KEY_LIFETIME) -> tuple[Session, str]:

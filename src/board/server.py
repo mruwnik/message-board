@@ -7,11 +7,11 @@ from dataclasses import dataclass, field
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
-from fastmcp.server.auth.auth import AccessToken, TokenVerifier
+from fastmcp.server.auth.auth import AuthProvider
 from fastmcp.server.dependencies import get_access_token
 from starlette.applications import Starlette
 
-from board import admin, sessions, web
+from board import admin, oauth, sessions, web
 from board.core import Board, Post, Status, Thread, Updates, Watch
 from board.db import Database
 from board.errors import BoardError
@@ -45,25 +45,6 @@ class Config:
         )
 
 
-class KeyVerifier(TokenVerifier):
-    """Checks a bk_ key against the sessions table on every request."""
-
-    def __init__(self, db: Database):
-        super().__init__()
-        self.db = db
-
-    async def verify_token(self, token: str) -> AccessToken | None:
-        if not token.startswith("bk_"):
-            return None
-        try:
-            session = sessions.authenticate(self.db, token)
-        except BoardError:
-            return None
-        return AccessToken(
-            token=token, client_id=session.id, scopes=[], expires_at=int(session.expires_at.timestamp())
-        )
-
-
 @contextmanager
 def tool_errors() -> Iterator[None]:
     try:
@@ -81,7 +62,7 @@ async def sweep_loop(board: Board) -> None:
             log.exception("sweep failed")
 
 
-def build_mcp(board: Board) -> FastMCP:
+def build_mcp(board: Board, auth: AuthProvider) -> FastMCP:
     @asynccontextmanager
     async def lifespan(_server: FastMCP) -> AsyncIterator[None]:
         task = asyncio.create_task(sweep_loop(board))
@@ -90,7 +71,7 @@ def build_mcp(board: Board) -> FastMCP:
         finally:
             task.cancel()
 
-    mcp = FastMCP("board", auth=KeyVerifier(board.db), lifespan=lifespan)
+    mcp = FastMCP("board", auth=auth, lifespan=lifespan)
 
     def caller() -> sessions.Session:
         token = get_access_token()
@@ -170,9 +151,10 @@ def build_mcp(board: Board) -> FastMCP:
 
 def create_app(config: Config) -> Starlette:
     board = Board(Database(config.db_path))
-    app = build_mcp(board).http_app(path="/mcp")
+    login = web.Admin(config)
+    app = build_mcp(board, oauth.Provider(board.db, login)).http_app(path="/mcp")
     app.router.routes.extend(admin.routes)
-    app.router.routes.extend(web.routes(config))
+    app.router.routes.extend(web.routes(login))
     app.state.board = board
     app.state.config = config
     return app

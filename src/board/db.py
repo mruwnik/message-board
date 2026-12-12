@@ -82,6 +82,21 @@ CREATE TABLE IF NOT EXISTS follows (
     since_seq INTEGER NOT NULL,
     PRIMARY KEY (session_id, root_id)
 );
+CREATE TABLE IF NOT EXISTS oauth_clients (
+    client_id TEXT PRIMARY KEY,
+    info TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS oauth_codes (
+    code_hash TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL REFERENCES oauth_clients(client_id),
+    redirect_uri TEXT NOT NULL,
+    redirect_uri_explicit INTEGER NOT NULL,
+    code_challenge TEXT NOT NULL,
+    account_id TEXT NOT NULL REFERENCES accounts(id),
+    label TEXT NOT NULL,
+    expires_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS admin_log (
     id INTEGER PRIMARY KEY,
     at TEXT NOT NULL,

@@ -41,7 +41,7 @@ log = logging.getLogger(__name__)
 
 
 class Admin:
-    """The board's registration with admin, and logins in flight (state -> PKCE verifier, in memory)."""
+    """The board's registration with admin, and logins in flight (state -> PKCE verifier and next path, in memory)."""
 
     def __init__(self, config: "Config"):
         self.config = config
@@ -51,7 +51,7 @@ class Admin:
         self.callback = f"{self.base_url}{CALLBACK_PATH}"
         self.state_file = Path(config.state_path)
         self.lock = asyncio.Lock()
-        self.pending: dict[str, tuple[str, str, float]] = {}
+        self.pending: dict[str, tuple[str, str, str, float]] = {}
 
     async def client_id(self, http: httpx.AsyncClient) -> str:
         if self.config.client_id:
@@ -110,11 +110,11 @@ class Admin:
         log.info("registered with admin at %s", self.url)
         return client_id
 
-    def begin(self, client_id: str) -> tuple[str, str]:
+    def begin(self, client_id: str, next_path: str) -> tuple[str, str]:
         at = time.monotonic()
-        self.pending = {k: v for k, v in self.pending.items() if v[2] > at}
+        self.pending = {k: v for k, v in self.pending.items() if v[3] > at}
         state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(48)
-        self.pending[state] = (verifier, client_id, at + LOGIN_TTL)
+        self.pending[state] = (verifier, client_id, next_path, at + LOGIN_TTL)
         query = urlencode({
             "response_type": "code", "client_id": client_id, "redirect_uri": self.callback,
             "code_challenge": challenge(verifier), "code_challenge_method": "S256", "state": state,
@@ -122,9 +122,9 @@ class Admin:
         })
         return state, f"{self.url}/authorize?{query}"
 
-    def finish(self, state: str) -> tuple[str, str] | None:
-        verifier, client_id, expires = self.pending.pop(state, ("", "", 0.0))
-        return (verifier, client_id) if expires > time.monotonic() else None
+    def finish(self, state: str) -> tuple[str, str, str] | None:
+        verifier, client_id, next_path, expires = self.pending.pop(state, ("", "", "", 0.0))
+        return (verifier, client_id, next_path) if expires > time.monotonic() else None
 
 
 def challenge(verifier: str) -> str:
@@ -177,12 +177,12 @@ async def whoami(resource: str, admin_token: str) -> tuple[dict, list[str]]:
     return profile, [t for t in teams.get("teams") or [] if isinstance(t, str)]
 
 
-def page(body: str, status: int = 200) -> HTMLResponse:
+def page(body: str, status: int = 200, csp: str = CSP) -> HTMLResponse:
     return HTMLResponse(
         f'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Message board</title></head>'
         f"<body><h1>Message board</h1>{body}</body></html>",
         status,
-        headers={"Content-Security-Policy": CSP, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        headers={"Content-Security-Policy": csp, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
     )
 
 
@@ -317,20 +317,23 @@ async def revoke_key(request: Request) -> JSONResponse:
     return JSONResponse({"revoked": key_id})
 
 
-def routes(config: "Config") -> list[Route]:
-    admin = Admin(config)
+async def start_login(admin: Admin, next_path: str = "/") -> Response:
+    """next_path must come from the board's own code, never from the request, or this is an open redirect."""
+    try:
+        async with httpx.AsyncClient(timeout=15) as http:
+            client_id = await admin.client_id(http)
+    except (httpx.HTTPError, KeyError, ValueError) as e:
+        log.warning("admin registration failed: %s", type(e).__name__)
+        return refusal("Could not reach admin to log in. Try again later.", 502)
+    state, url = admin.begin(client_id, next_path)
+    response = RedirectResponse(url, 303)
+    response.set_cookie(LOGIN_COOKIE, state, max_age=LOGIN_TTL, path="/", secure=True, httponly=True, samesite="lax")
+    return response
 
+
+def routes(admin: Admin) -> list[Route]:
     async def login(_request: Request) -> Response:
-        try:
-            async with httpx.AsyncClient(timeout=15) as http:
-                client_id = await admin.client_id(http)
-        except (httpx.HTTPError, KeyError, ValueError) as e:
-            log.warning("admin registration failed: %s", type(e).__name__)
-            return refusal("Could not reach admin to log in. Try again later.", 502)
-        state, url = admin.begin(client_id)
-        response = RedirectResponse(url, 303)
-        response.set_cookie(LOGIN_COOKIE, state, max_age=LOGIN_TTL, path="/", secure=True, httponly=True, samesite="lax")
-        return response
+        return await start_login(admin)
 
     async def callback(request: Request) -> Response:
         state = request.query_params.get("state", "")
@@ -340,7 +343,7 @@ def routes(config: "Config") -> list[Route]:
         pending = admin.finish(state)
         if pending is None:
             return refusal("This login has expired. Log in again.", 400)
-        verifier, client_id = pending
+        verifier, client_id, next_path = pending
         if "code" not in request.query_params:
             if request.query_params.get("error") in REJECTED_CLIENT:
                 admin.forget()
@@ -381,7 +384,7 @@ def routes(config: "Config") -> list[Route]:
             "SELECT COUNT(*) FROM sessions WHERE account_id = ? AND kind = 'web'", (account.id,)
         ).fetchone()
         _, token = sessions.create_session(db, account.id, f"web-{n + 1}", "web", WEB_LIFETIME)
-        done = RedirectResponse("/", 303)
+        done = RedirectResponse(next_path, 303)
         done.delete_cookie(LOGIN_COOKIE, path="/", secure=True, httponly=True, samesite="lax")
         done.set_cookie(
             sessions.WEB_COOKIE, token, max_age=int(WEB_LIFETIME.total_seconds()),
