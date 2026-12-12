@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import secrets
+import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal
@@ -123,5 +124,10 @@ def authenticate(db: Database, token: str) -> Session:
 def revoke(db: Database, session_id: str) -> None:
     """Ends a session at once; the commit wakes its waiting calls, which then fail their session check."""
     with db.tx() as c:
-        c.execute("UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", (ts(now()), session_id))
-        # Claims held by the session are released here, in this transaction.
+        revoke_in(c, session_id)
+
+
+def revoke_in(c: sqlite3.Connection, session_id: str) -> None:
+    """revoke inside the caller's transaction, so admin actions can revoke many sessions and log in one commit."""
+    c.execute("UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", (ts(now()), session_id))
+    # Claims held by the session are released here, in this transaction.
