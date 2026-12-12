@@ -13,7 +13,7 @@ from mcp.shared.auth import AuthorizationCodeResult
 
 from board import sessions
 from board.web import challenge
-from test_web import admin, as_header, config, running, set_cookies, stub_admin, web_cookie  # noqa: F401
+from test_web import admin, as_header, config, log_in, running, set_cookies, stub_admin  # noqa: F401
 
 REDIRECT = "http://localhost:9999/callback"
 
@@ -32,42 +32,52 @@ def authorize_params(client: dict, verifier: str, redirect: str = REDIRECT) -> d
     }
 
 
-async def to_consent(http, url: str, cookie: dict) -> tuple[httpx.Response, dict]:
-    """GETs a consent URL, logging in through the stub first if there is no web session."""
-    page = await http.get(url, headers=cookie)
-    if page.status_code == 200 or cookie:
-        return page, cookie
+async def start(http, client, verifier, jar: dict, redirect: str = REDIRECT, **params) -> httpx.Response:
+    """The MCP client sends the browser to /authorize; jar holds that browser's cookies."""
+    started = await http.get(
+        "/authorize", params={**authorize_params(client, verifier, redirect), **params}, headers=as_header(jar)
+    )
+    jar.update(set_cookies(started))
+    return started
+
+
+async def to_consent(http, url: str, jar: dict) -> httpx.Response:
+    """GETs a consent URL, logging in through the stub first if the browser has no web session."""
+    page = await http.get(url, headers=as_header(jar))
+    if page.status_code != 303:
+        return page
     callback = httpx.get(page.headers["location"]).headers["location"]
-    done = await http.get(callback, headers=as_header(set_cookies(page)))
+    done = await http.get(callback, headers=as_header({**jar, **set_cookies(page)}))
     if sessions.WEB_COOKIE not in set_cookies(done):
-        return done, {}
+        return done
     assert urlsplit(done.headers["location"]).path == urlsplit(url).path
-    cookie = web_cookie(done)
-    return await http.get(done.headers["location"], headers=cookie), cookie
+    jar[sessions.WEB_COOKIE] = set_cookies(done)[sessions.WEB_COOKIE]
+    return await http.get(done.headers["location"], headers=as_header(jar))
 
 
 def field(page: httpx.Response, name: str) -> str:
     return re.search(rf'name="{name}"[^>]*value="([^"]*)"', page.text).group(1)
 
 
-async def approve(http, page, cookie, **overrides) -> httpx.Response:
-    form = {"req": field(page, "req"), "csrf": field(page, "csrf"), "label": field(page, "label"), "action": "approve"}
-    return await http.post(
-        "/oauth/consent", data={**form, **overrides}, headers={**cookie, "Origin": str(http.base_url)}
-    )
+def form(page: httpx.Response) -> dict:
+    return {"req": field(page, "req"), "csrf": field(page, "csrf"), "label": field(page, "label"), "action": "approve"}
 
 
-async def get_code(http, client, verifier, cookie=None) -> tuple[str, dict, httpx.Response]:
-    started = await http.get("/authorize", params=authorize_params(client, verifier))
-    assert started.status_code == 302
-    page, cookie = await to_consent(http, started.headers["location"], cookie or {})
+async def approve(http, page, jar: dict) -> httpx.Response:
+    return await http.post("/oauth/consent", data=form(page), headers={**as_header(jar), "Origin": str(http.base_url)})
+
+
+async def get_code(http, client, verifier, jar: dict) -> tuple[str, httpx.Response]:
+    started = await start(http, client, verifier, jar)
+    assert started.status_code == 302 and urlsplit(started.headers["location"]).path == "/oauth/consent"
+    page = await to_consent(http, started.headers["location"], jar)
     assert page.status_code == 200
-    done = await approve(http, page, cookie)
+    done = await approve(http, page, jar)
     assert done.status_code == 303
     assert done.headers["location"].startswith(REDIRECT + "?")
     query = parse_qs(urlsplit(done.headers["location"]).query)
     assert query["state"] == ["st8"]
-    return query["code"][0], cookie, page
+    return query["code"][0], page
 
 
 async def exchange(http, client, code, verifier, redirect=REDIRECT) -> httpx.Response:
@@ -89,9 +99,9 @@ async def test_mcp_login_flow(config):
         client = registered.json()
         assert client["token_endpoint_auth_method"] == "none" and client.get("client_secret") is None
 
-        verifier = secrets.token_urlsafe(48)
-        code, cookie, page = await get_code(http, client, verifier)
-        assert "Claude Code" in page.text and "localhost" in page.text
+        verifier, jar = secrets.token_urlsafe(48), {}
+        code, page = await get_code(http, client, verifier, jar)
+        assert "Claude Code" in page.text and "localhost:9999" in page.text
         assert field(page, "label") == "claude-code"
         assert "http://localhost:9999" in page.headers["content-security-policy"]
 
@@ -100,6 +110,10 @@ async def test_mcp_login_flow(config):
         token = issued.json()["access_token"]
         assert token.startswith("bk_") and "refresh_token" not in issued.json()
         assert (await exchange(http, client, code, verifier)).status_code == 401
+        refresh = await http.post("/token", data={
+            "grant_type": "refresh_token", "refresh_token": token, "client_id": client["client_id"],
+        })
+        assert refresh.status_code >= 400
 
         async with Client(f"{http.base_url}/mcp", auth=token) as agent:
             assert (await agent.call_tool("updates", {})).structured_content is not None
@@ -107,16 +121,19 @@ async def test_mcp_login_flow(config):
         db = app.state.board.db
         session = sessions.authenticate(db, token)
         assert (session.kind, session.label) == ("key", "claude-code")
-        keys = (await http.get("/api/keys", headers=cookie)).json()["keys"]
+        keys = (await http.get("/api/keys", headers=as_header(jar))).json()["keys"]
         assert [k["label"] for k in keys] == ["claude-code"]
         dump = "\n".join(db.conn.iterdump())
         for secret in (token, code, "test_access_token_", "test_refresh_token_"):
             assert secret not in dump
 
-        _, _, again = await get_code(http, client, verifier, cookie)
+        # Consent is asked again for every authorization, even with a live web session.
+        _, again = await get_code(http, client, verifier, jar)
         assert field(again, "label") == "claude-code-2"
 
-        revoked = await http.post(f"/api/keys/{session.id}/revoke", headers={**cookie, "Origin": str(http.base_url)})
+        revoked = await http.post(
+            f"/api/keys/{session.id}/revoke", headers={**as_header(jar), "Origin": str(http.base_url)}
+        )
         assert revoked.status_code == 200
         assert await mcp_status(http, token) == 401
 
@@ -142,12 +159,26 @@ async def test_discovery(config):
 
 
 @pytest.mark.anyio
+async def test_pkce_must_be_s256(config):
+    async with running(config) as (app, http):
+        client = (await register(http)).json()
+        plain = await start(http, client, "v" * 43, {}, code_challenge="v" * 43, code_challenge_method="plain")
+        missing = await http.get(
+            "/authorize", params={k: v for k, v in authorize_params(client, "v" * 43).items() if k != "code_challenge"}
+        )
+        for refused in (plain, missing):
+            query = parse_qs(urlsplit(refused.headers["location"]).query)
+            assert refused.headers["location"].startswith(REDIRECT + "?") and query["error"] == ["invalid_request"]
+            assert "code" not in query
+
+
+@pytest.mark.anyio
 async def test_code_is_bound_to_verifier_client_and_redirect(config):
     async with running(config) as (app, http):
         client = (await register(http)).json()
         other = (await register(http, "Other", "http://127.0.0.1:7777/cb")).json()
         verifier = secrets.token_urlsafe(48)
-        code, _, _ = await get_code(http, client, verifier)
+        code, _ = await get_code(http, client, verifier, {})
 
         assert (await exchange(http, client, code, secrets.token_urlsafe(48))).status_code == 401
         assert (await exchange(http, other, code, verifier)).status_code == 401
@@ -159,23 +190,80 @@ async def test_code_is_bound_to_verifier_client_and_redirect(config):
 async def test_consent_post_needs_origin_csrf_and_the_same_session(config):
     async with running(config) as (app, http):
         client = (await register(http)).json()
-        started = await http.get("/authorize", params=authorize_params(client, secrets.token_urlsafe(48)))
-        page, cookie = await to_consent(http, started.headers["location"], {})
-        form = {"req": field(page, "req"), "csrf": field(page, "csrf"), "label": "x", "action": "approve"}
+        jar = {}
+        started = await start(http, client, secrets.token_urlsafe(48), jar)
+        page = await to_consent(http, started.headers["location"], jar)
+        data = form(page)
+        # The same browser after logging in again: same authorization request, another web session.
+        relogged = {k: v for k, v in jar.items() if k != sessions.WEB_COOKIE}
+        assert (await to_consent(http, started.headers["location"], relogged)).status_code == 200
 
-        _, other_cookie = await to_consent(http, started.headers["location"], {})
+        origin = {"Origin": str(http.base_url)}
         attempts = [
-            (form, {**cookie, "Origin": "https://evil.example"}),
-            (form, cookie),
-            ({**form, "csrf": ""}, {**cookie, "Origin": str(http.base_url)}),
-            ({k: v for k, v in form.items() if k != "csrf"}, {**cookie, "Origin": str(http.base_url)}),
-            (form, {**other_cookie, "Origin": str(http.base_url)}),
+            (data, {**as_header(jar), "Origin": "https://evil.example"}),
+            (data, as_header(jar)),
+            ({**data, "csrf": ""}, {**as_header(jar), **origin}),
+            ({k: v for k, v in data.items() if k != "csrf"}, {**as_header(jar), **origin}),
+            (data, {**as_header(relogged), **origin}),
         ]
-        for data, headers in attempts:
-            refused = await http.post("/oauth/consent", data=data, headers=headers)
-            assert refused.status_code == 403, (data, headers)
+        for body, headers in attempts:
+            refused = await http.post("/oauth/consent", data=body, headers=headers)
+            assert refused.status_code == 403, (body, headers)
             assert "location" not in refused.headers
-        assert (await approve(http, page, cookie)).status_code == 303
+        assert (await approve(http, page, jar)).status_code == 303
+
+
+@pytest.mark.anyio
+async def test_consent_is_bound_to_the_browser_that_started_it(config):
+    """Login CSRF: an attacker starts a flow and sends the consent link to someone else."""
+    async with running(config) as (app, http):
+        client = (await register(http)).json()
+        attacker, victim = {}, {}
+        started = await start(http, client, secrets.token_urlsafe(48), attacker)
+        victim[sessions.WEB_COOKIE] = set_cookies(await log_in(http))[sessions.WEB_COOKIE]
+        url = started.headers["location"]
+        assert (await http.get(url, headers=as_header(victim))).status_code == 403
+
+        page = await to_consent(http, url, attacker)
+        foreign = {**victim, **{k: v for k, v in attacker.items() if k != sessions.WEB_COOKIE}}
+        assert (await to_consent(http, url, foreign)).status_code == 200
+        posted = await http.post(
+            "/oauth/consent", data=form(page), headers={**as_header(victim), "Origin": str(http.base_url)}
+        )
+        assert posted.status_code == 403 and "location" not in posted.headers
+
+
+@pytest.mark.anyio
+async def test_client_name_is_bounded_and_escaped(config):
+    async with running(config) as (app, http):
+        assert (await register(http, "n" * 101)).status_code == 400
+        assert (await register(http, "n" * 100)).status_code == 201
+        client = (await register(http, '<img src=x onerror="alert(1)">Claude')).json()
+        jar = {}
+        started = await start(http, client, secrets.token_urlsafe(48), jar)
+        page = await to_consent(http, started.headers["location"], jar)
+        assert page.status_code == 200
+        assert "<img" not in page.text and "&lt;img src=x onerror=&quot;alert(1)&quot;&gt;Claude" in page.text
+        assert sessions.LABEL_RE.fullmatch(field(page, "label"))
+
+
+@pytest.mark.anyio
+async def test_oauth_session_has_no_admin_rights(config):
+    async with running(replace(config, admin_account_ids=("per_stub123",))) as (app, http):
+        client = (await register(http)).json()
+        verifier, jar = secrets.token_urlsafe(48), {}
+        code, _ = await get_code(http, client, verifier, jar)
+        token = (await exchange(http, client, code, verifier)).json()["access_token"]
+
+        origin = {"Origin": str(http.base_url)}
+        for credentials in (
+            {"Authorization": f"Bearer {token}"},
+            as_header({sessions.ADMIN_COOKIE: token}),
+            as_header({sessions.WEB_COOKIE: token}),
+        ):
+            assert (await http.get("/admin/api/sessions", headers=credentials)).status_code == 401
+            assert (await http.post("/admin/session", headers={**credentials, **origin})).status_code == 401
+        assert (await http.post("/admin/session", headers={**as_header(jar), **origin})).status_code == 200
 
 
 @pytest.mark.anyio
@@ -193,9 +281,9 @@ async def test_redirect_uris(config):
 
         client = (await register(http)).json()
         for unregistered in ("http://localhost:9999/elsewhere", "http://127.0.0.1:9999/callback"):
-            refused = await http.get("/authorize", params=authorize_params(client, "v" * 43, unregistered))
+            refused = await start(http, client, "v" * 43, {}, unregistered)
             assert refused.status_code == 400 and "location" not in refused.headers
-        other_port = await http.get("/authorize", params=authorize_params(client, "v" * 43, "http://localhost:4321/callback"))
+        other_port = await start(http, client, "v" * 43, {}, "http://localhost:4321/callback")
         assert urlsplit(other_port.headers["location"]).path == "/oauth/consent"
 
 
@@ -204,9 +292,10 @@ async def test_inactive_person_never_reaches_consent(config, tmp_path):
     with stub_admin(tmp_path / "stub", STUB_LIFECYCLE="inactive") as inactive:
         async with running(replace(config, admin_url=inactive["url"])) as (app, http):
             client = (await register(http)).json()
-            started = await http.get("/authorize", params=authorize_params(client, secrets.token_urlsafe(48)))
-            page, cookie = await to_consent(http, started.headers["location"], {})
-            assert page.status_code == 403 and not cookie
+            jar = {}
+            started = await start(http, client, secrets.token_urlsafe(48), jar)
+            page = await to_consent(http, started.headers["location"], jar)
+            assert page.status_code == 403 and sessions.WEB_COOKIE not in jar
             assert app.state.board.db.conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
 
 
@@ -218,9 +307,11 @@ class Browser(OAuth):
         self.http, self.redirected = http, ""
 
     async def redirect_handler(self, authorization_url: str) -> None:
+        jar = {}
         started = await self.http.get(authorization_url)
-        page, cookie = await to_consent(self.http, started.headers["location"], {})
-        self.redirected = (await approve(self.http, page, cookie)).headers["location"]
+        jar.update(set_cookies(started))
+        page = await to_consent(self.http, started.headers["location"], jar)
+        self.redirected = (await approve(self.http, page, jar)).headers["location"]
 
     async def callback_handler(self) -> AuthorizationCodeResult:
         query = parse_qs(urlsplit(self.redirected).query)

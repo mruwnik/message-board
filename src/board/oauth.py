@@ -7,9 +7,12 @@ import html
 import re
 import secrets
 import time
+from contextvars import ContextVar
+from dataclasses import dataclass
 from urllib.parse import urlencode, urlsplit
 
 from fastmcp.server.auth.auth import AccessToken, OAuthProvider
+from mcp.server.auth.handlers.authorize import AuthorizationHandler
 from mcp.server.auth.handlers.metadata import MetadataHandler
 from mcp.server.auth.provider import (
     AuthorizationCode,
@@ -34,9 +37,15 @@ from board.errors import BoardError
 from board.web import CSP, Admin, page, refusal, start_login, web_session
 
 CONSENT_PATH = "/oauth/consent"
+STALE = "This authorization request has expired or was started in another browser. Start again from your MCP client."
 REQUEST_TTL = 600
 CODE_TTL = 120
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
+MAX_CLIENT_NAME = 100
+# Ties an authorization request to the browser that opened /authorize, so a consent link sent to someone else
+# (login CSRF) is refused.
+BROWSER_COOKIE = "__Host-board_oauth"
+browser: ContextVar[str] = ContextVar("browser")
 
 
 class Client(OAuthClientInformationFull):
@@ -45,6 +54,14 @@ class Client(OAuthClientInformationFull):
         if redirect_uri is not None and any(loopback_match(str(redirect_uri), str(r)) for r in self.redirect_uris or []):
             return redirect_uri
         return super().validate_redirect_uri(redirect_uri)
+
+
+@dataclass(frozen=True)
+class Pending:
+    client: Client
+    params: AuthorizationParams
+    browser_hash: str
+    expires: float
 
 
 class Code(AuthorizationCode):
@@ -84,7 +101,7 @@ class Provider(OAuthProvider):
     def __init__(self, db: Database, admin: Admin):
         super().__init__(base_url=admin.base_url, client_registration_options=ClientRegistrationOptions(enabled=True))
         self.db, self.admin = db, admin
-        self.pending: dict[str, tuple[Client, AuthorizationParams, float]] = {}
+        self.pending: dict[str, Pending] = {}
         self.csrf_key = secrets.token_bytes(32)
 
     async def get_client(self, client_id: str) -> Client | None:
@@ -92,6 +109,8 @@ class Provider(OAuthProvider):
         return Client.model_validate_json(row[0]) if row else None
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
+        if len(client_info.client_name or "") > MAX_CLIENT_NAME:
+            raise RegistrationError("invalid_client_metadata", f"client_name is over {MAX_CLIENT_NAME} characters")
         for uri in client_info.redirect_uris or []:
             if not allowed_redirect(str(uri)):
                 raise RegistrationError("invalid_redirect_uri", "redirect URIs must be https or http on loopback")
@@ -109,10 +128,22 @@ class Provider(OAuthProvider):
         if params.resource and params.resource.rstrip("/") != str(self._resource_url).rstrip("/"):
             raise AuthorizeError("invalid_target", f"this server issues tokens only for {self._resource_url}")
         at = time.monotonic()
-        self.pending = {k: v for k, v in self.pending.items() if v[2] > at}
+        self.pending = {k: v for k, v in self.pending.items() if v.expires > at}
         req = secrets.token_urlsafe(32)
-        self.pending[req] = (client, params, at + REQUEST_TTL)
+        self.pending[req] = Pending(client, params, sessions.hash_token(browser.get()), at + REQUEST_TTL)
         return f"{self.admin.base_url}{CONSENT_PATH}?{urlencode({'req': req})}"
+
+    async def authorize_endpoint(self, request: Request) -> Response:
+        nonce = request.cookies.get(BROWSER_COOKIE) or secrets.token_urlsafe(32)
+        reset = browser.set(nonce)
+        try:
+            response = await AuthorizationHandler(self).handle(request)
+        finally:
+            browser.reset(reset)
+        response.set_cookie(
+            BROWSER_COOKIE, nonce, max_age=REQUEST_TTL, path="/", secure=True, httponly=True, samesite="lax"
+        )
+        return response
 
     async def load_authorization_code(self, client: OAuthClientInformationFull, authorization_code: str) -> Code | None:
         row = self.db.conn.execute(
@@ -171,7 +202,9 @@ class Provider(OAuthProvider):
                 route.path, cors_middleware(MetadataHandler(metadata).handle, ["GET", "OPTIONS"]),
                 methods=["GET", "OPTIONS"],
             )
-            if route.path == "/.well-known/oauth-authorization-server" else route
+            if route.path == "/.well-known/oauth-authorization-server"
+            else Route(route.path, self.authorize_endpoint, methods=["GET", "POST"]) if route.path == "/authorize"
+            else route
             for route in super().get_routes(mcp_path)
         ]
         return [
@@ -180,9 +213,13 @@ class Provider(OAuthProvider):
             Route(CONSENT_PATH, self.consent, methods=["POST"]),
         ]
 
-    def live(self, req: object) -> tuple[Client, AuthorizationParams, float] | None:
+    def live(self, req: object, request: Request) -> Pending | None:
+        """The pending request, if it has not expired and this is the browser that opened it."""
         pending = self.pending.get(req) if isinstance(req, str) else None
-        return pending if pending and pending[2] > time.monotonic() else None
+        if pending is None or pending.expires <= time.monotonic():
+            return None
+        nonce = request.cookies.get(BROWSER_COOKIE, "")
+        return pending if hmac.compare_digest(sessions.hash_token(nonce), pending.browser_hash) else None
 
     def csrf(self, req: str, session_id: str) -> str:
         return hmac.new(self.csrf_key, f"{req}\0{session_id}".encode(), hashlib.sha256).hexdigest()
@@ -207,15 +244,15 @@ Approving sends it a key and returns you to <strong>{html.escape(target.netloc)}
 
     async def consent_page(self, request: Request) -> Response:
         req = request.query_params.get("req", "")
-        pending = self.live(req)
+        pending = self.live(req, request)
         if pending is None:
-            return refusal("This authorization request has expired. Start again from your MCP client.", 400)
+            return refusal(STALE, 403)
         try:
             session = web_session(request)
         except BoardError:
             return await start_login(self.admin, f"{CONSENT_PATH}?{urlencode({'req': req})}")
-        client, params, _ = pending
-        return self.render(req, session, client, params, default_label(self.db, session.account_id, client.client_name))
+        label = default_label(self.db, session.account_id, pending.client.client_name)
+        return self.render(req, session, pending.client, pending.params, label)
 
     async def consent(self, request: Request) -> Response:
         try:
@@ -227,10 +264,10 @@ Approving sends it a key and returns you to <strong>{html.escape(target.netloc)}
         req, csrf, label = form.get("req"), form.get("csrf"), form.get("label")
         if not (isinstance(req, str) and isinstance(csrf, str) and hmac.compare_digest(csrf, self.csrf(req, session.id))):
             return refusal("This approval did not come from your board session.", 403)
-        pending = self.live(req)
+        pending = self.live(req, request)
         if pending is None:
-            return refusal("This authorization request has expired. Start again from your MCP client.", 400)
-        client, params, _ = pending
+            return refusal(STALE, 403)
+        client, params = pending.client, pending.params
         redirect = str(params.redirect_uri)
         if form.get("action") != "approve":
             del self.pending[req]
