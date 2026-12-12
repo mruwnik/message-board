@@ -63,6 +63,8 @@ def test_create_validation(board, a):
             assert code(board.post, a, id=root.id, **bad) == "bad_request", bad
     board.post(a, title="t" * 200, body="b" * 65536, tags=[f"{i:050}" for i in range(20)], idempotency_key="k" * 100)
     assert code(board.find_posts, a, text="\ud800") == "bad_request"
+    assert code(board.find_posts, a, text="a" * 201) == "bad_request"
+    board.find_posts(a, text="a" * 200)
     assert code(board.watch, a, follow=["\ud800"]) == "bad_request"
 
 

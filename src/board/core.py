@@ -498,7 +498,7 @@ class Board:
             where.append("EXISTS (SELECT 1 FROM json_each(p.tags) WHERE value = ?)")
             args.append(tag)
         if text:
-            check_text("text", text, MAX_BODY_CHARS)
+            check_text("text", text, MAX_TITLE_CHARS)
             pattern = "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
             where.append("(p.title LIKE ? ESCAPE '\\' OR p.body LIKE ? ESCAPE '\\')")
             args += [pattern, pattern]
