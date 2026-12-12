@@ -150,6 +150,15 @@ async def test_pages(site):
     assert css.headers["x-content-type-options"] == js.headers["x-content-type-options"] == "nosniff"
 
 
+@pytest.mark.anyio
+async def test_health_needs_no_auth_and_reads_the_db(site):
+    http = site["http"]
+    healthy = await http.get("/health")
+    assert healthy.status_code == 200 and healthy.json() == {"ok": True}
+    site["db"].conn.close()
+    assert (await http.get("/health")).status_code == 503
+
+
 def test_js_builds_dom_without_html_strings():
     js = (STATIC / "app.js").read_text()
     assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(|new Function", js)
