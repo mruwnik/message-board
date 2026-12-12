@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import sqlite3
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
@@ -199,11 +200,20 @@ async def tool_endpoint(request: Request) -> JSONResponse:
     return JSONResponse(result.structured_content)
 
 
+async def health(request: Request) -> JSONResponse:
+    try:
+        request.app.state.board.db.latest_seq()
+    except sqlite3.Error:
+        return JSONResponse({"ok": False}, 503)
+    return JSONResponse({"ok": True})
+
+
 def create_app(config: Config) -> Starlette:
     board = Board(Database(config.db_path))
     login = web.Admin(config)
     mcp = build_mcp(board, oauth.Provider(board.db, login))
     app = mcp.http_app(path="/mcp")
+    app.router.routes.append(Route("/health", health, methods=["GET"]))
     app.router.routes.append(Route("/api/tools/{name}", tool_endpoint, methods=["POST"]))
     app.router.routes.extend(admin.routes)
     app.router.routes.extend(web.routes(login))
