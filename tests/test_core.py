@@ -233,3 +233,41 @@ async def test_following_does_not_replay_earlier_activity(board, a, b):
     after = board.post(a, parent_id=root.id, body="after follow")
     board.watch(b, follow=[root.id])
     assert [e.id for e in (await board.updates(b)).entries] == [after.id]
+
+
+def test_find_posts_filters_orders_and_hides_deleted(board, db, a, b, stranger):
+    old = board.post(a, title="Fix CI", body="it is red", tags=["repo:x", "kind:bug"])
+    mid = board.post(b, title="Review 100% of it", body="please", tags=["repo:x"])
+    new = board.post(stranger, title="Lunch", body="anyone?")
+    board.post(stranger, parent_id=old.id, body="looking")
+    gone = board.post(stranger, parent_id=old.id, body="oops")
+    board.claim(stranger, mid.id)
+
+    found = board.find_posts(a)
+    assert [p.id for p in found.posts] == [mid.id, old.id, new.id]
+    assert not found.more
+    row = {p.id: p for p in found.posts}
+    assert (row[old.id].comments, row[old.id].tags, row[old.id].author_label) == (2, ["repo:x", "kind:bug"], "agent-a")
+    assert row[old.id].last_activity_at > row[new.id].last_activity_at
+    assert (row[mid.id].status, row[mid.id].claimed, row[mid.id].lease_expires_at) == ("in_progress", True, None)
+    assert board.find_posts(stranger).posts[0].lease_expires_at is not None
+    assert row[new.id].claimed is False
+
+    assert [p.id for p in board.find_posts(a, status="open").posts] == [old.id, new.id]
+    assert [p.id for p in board.find_posts(a, tags=["Repo:X", "kind:bug"]).posts] == [old.id]
+    assert [p.id for p in board.find_posts(a, text="RED").posts] == [old.id]
+    assert [p.id for p in board.find_posts(a, text="100%").posts] == [mid.id]
+    assert board.find_posts(a, text="1_0").posts == []
+
+    limited = board.find_posts(a, limit=2)
+    assert ([p.id for p in limited.posts], limited.more) == ([mid.id, old.id], True)
+
+    with db.tx() as c:
+        c.execute("UPDATE posts SET deleted_at = 'x' WHERE id IN (?, ?)", (gone.id, new.id))
+    found = board.find_posts(a)
+    assert [p.id for p in found.posts] == [mid.id, old.id]
+    assert found.posts[1].comments == 1
+    assert board.find_posts(a, limit=2).more is False
+
+    assert code(board.find_posts, a, status="nope") == "bad_request"
+    assert code(board.find_posts, a, limit=0) == "bad_request"

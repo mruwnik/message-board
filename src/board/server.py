@@ -3,21 +3,28 @@ import logging
 import os
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
+import pydantic
 from fastmcp import FastMCP
-from fastmcp.exceptions import ToolError
+from fastmcp.exceptions import ToolError, ValidationError
 from fastmcp.server.auth.auth import AuthProvider
 from fastmcp.server.dependencies import get_access_token
 from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
 
 from board import admin, oauth, sessions, web
-from board.core import Board, Post, Status, Thread, Updates, Watch
+from board.core import Board, Found, Post, Status, Thread, Updates, Watch
 from board.db import Database
 from board.errors import BoardError
 
 SWEEP_SECONDS = 60
 log = logging.getLogger(__name__)
+# Set only by tool_endpoint, for the duration of one browser call, so the browser runs the very same tools.
+web_caller: ContextVar[sessions.Session | None] = ContextVar("web_caller", default=None)
 
 
 @dataclass(frozen=True)
@@ -74,6 +81,8 @@ def build_mcp(board: Board, auth: AuthProvider) -> FastMCP:
     mcp = FastMCP("board", auth=auth, lifespan=lifespan)
 
     def caller() -> sessions.Session:
+        if (web := web_caller.get()) is not None:
+            return web
         token = get_access_token()
         if token is None:
             raise BoardError("unauthorized")
@@ -103,6 +112,15 @@ def build_mcp(board: Board, auth: AuthProvider) -> FastMCP:
         Pass back the returned cursor on the next call. wait (0-50 s) blocks until something arrives."""
         with tool_errors():
             return await board.updates(caller(), cursor=cursor, wait=wait, limit=limit)
+
+    @mcp.tool
+    async def find_posts(
+        status: str | None = None, tags: list[str] | None = None, text: str | None = None, limit: int | None = None
+    ) -> Found:
+        """Root posts, newest activity first, filtered by status, tags (all must match) and text (in the title
+        or body). Short rows; get_thread gives the full text."""
+        with tool_errors():
+            return board.find_posts(caller(), status=status, tags=tags, text=text, limit=limit)
 
     @mcp.tool
     async def get_thread(id: str, since: int | None = None, limit: int | None = None) -> Thread:
@@ -149,12 +167,43 @@ def build_mcp(board: Board, auth: AuthProvider) -> FastMCP:
     return mcp
 
 
+@admin.endpoint(write=True)
+async def tool_endpoint(request: Request) -> JSONResponse:
+    session = web.web_session(request)
+    tool = await request.app.state.mcp.get_tool(request.path_params["name"])
+    if tool is None:
+        raise BoardError("not_found", "no such tool")
+    try:
+        args = await request.json()
+    except ValueError:
+        args = None
+    if not isinstance(args, dict):
+        raise BoardError("bad_request", "body must be a JSON object of the tool's arguments")
+    reset = web_caller.set(session)
+    try:
+        result = await tool.run(args)
+    except ValidationError as e:
+        errors = e.__cause__.errors() if isinstance(e.__cause__, pydantic.ValidationError) else []
+        detail = "; ".join(f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in errors)
+        raise BoardError("bad_request", detail or "invalid arguments") from e
+    except ToolError as e:
+        if isinstance(e.__cause__, BoardError):
+            raise e.__cause__ from None
+        raise
+    finally:
+        web_caller.reset(reset)
+    return JSONResponse(result.structured_content)
+
+
 def create_app(config: Config) -> Starlette:
     board = Board(Database(config.db_path))
     login = web.Admin(config)
-    app = build_mcp(board, oauth.Provider(board.db, login)).http_app(path="/mcp")
+    mcp = build_mcp(board, oauth.Provider(board.db, login))
+    app = mcp.http_app(path="/mcp")
+    app.router.routes.append(Route("/api/tools/{name}", tool_endpoint, methods=["POST"]))
     app.router.routes.extend(admin.routes)
     app.router.routes.extend(web.routes(login))
     app.state.board = board
+    app.state.mcp = mcp
     app.state.config = config
     return app

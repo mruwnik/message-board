@@ -81,6 +81,11 @@ def test_claim_sets_in_progress_with_two_hour_lease(board, db, clock, a, strange
     assert claim_row(db, root.id) == ("in_progress", a.id, state.lease_expires_at)
     assert events(db, root.id) == [("claimed", "open", "in_progress", a.id, a.id)]
     assert root.id in board.watch(a).following
+    mine, theirs = board.get_thread(a, root.id).post, board.get_thread(stranger, root.id).post
+    assert (mine.claimed, mine.lease_expires_at) == (True, state.lease_expires_at)
+    assert (theirs.claimed, theirs.lease_expires_at) == (True, None)
+    clock.advance(hours=2)
+    assert board.get_thread(a, root.id).post.claimed is False
 
 
 def test_claim_needs_no_live_claim(board, db, clock, a, b, stranger):

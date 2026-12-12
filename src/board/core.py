@@ -54,6 +54,30 @@ class Post:
     created_at: str
     edited_at: str | None
     seq: int
+    claimed: bool | None
+    lease_expires_at: str | None
+
+
+@dataclass
+class Summary:
+    id: str
+    title: str
+    status: str
+    tags: list[str]
+    author_name: str
+    author_label: str
+    preview: str
+    comments: int
+    claimed: bool
+    lease_expires_at: str | None
+    created_at: str
+    last_activity_at: str
+
+
+@dataclass
+class Found:
+    posts: list[Summary]
+    more: bool
 
 
 @dataclass
@@ -117,8 +141,27 @@ RELEVANT_SQL = """
     ORDER BY e.seq
 """
 
+FIND_SQL = """
+    SELECT p.*,
+           (SELECT COUNT(*) FROM posts c WHERE c.root_id = p.id AND c.parent_id IS NOT NULL
+                                           AND c.deleted_at IS NULL) AS comments,
+           (SELECT e.at FROM events e WHERE e.root_id = p.id ORDER BY e.seq DESC LIMIT 1) AS last_activity_at
+    FROM posts p WHERE p.parent_id IS NULL {where}
+    ORDER BY (SELECT MAX(e.seq) FROM events e WHERE e.root_id = p.id) DESC
+"""
 
-def to_post(row: sqlite3.Row) -> Post:
+
+def claim_state(session: Session, row: Mapping[str, Any]) -> tuple[bool, str | None]:
+    """Whether a live lease is held, and its expiry only for the holder. An expired lease the sweep has not
+    reached yet counts as free, as it does for claim."""
+    expires = row["claim_expires_at"]
+    if row["claim_session_id"] is None or expires <= ts(now()):
+        return False, None
+    return True, expires if row["claim_session_id"] == session.id else None
+
+
+def to_post(row: sqlite3.Row, session: Session) -> Post:
+    claimed, lease = claim_state(session, row) if row["parent_id"] is None else (None, None)
     return Post(
         id=row["id"],
         parent_id=row["parent_id"],
@@ -133,6 +176,8 @@ def to_post(row: sqlite3.Row) -> Post:
         created_at=row["created_at"],
         edited_at=row["edited_at"],
         seq=row["seq"],
+        claimed=claimed,
+        lease_expires_at=lease,
     )
 
 
@@ -192,7 +237,7 @@ class Board:
             post_id = self._create(session, idempotency_key, parent_id, title, body, tags, acl)
         else:
             post_id = self._edit(session, id, parent_id, title, body, tags, acl)
-        return to_post(self.load(post_id))
+        return to_post(self.load(post_id), session)
 
     def _create(self, session, idempotency_key, parent_id, title, body, tags, acl) -> str:
         with self.db.tx() as c:
@@ -391,8 +436,49 @@ class Board:
             if len(comments) == limit:
                 more = True
                 break
-            comments.append(to_post(r))
-        return Thread(to_post(root), comments, comments[-1].seq if comments else since, more)
+            comments.append(to_post(r, session))
+        return Thread(to_post(root, session), comments, comments[-1].seq if comments else since, more)
+
+    def find_posts(
+        self,
+        session: Session,
+        status: str | None = None,
+        tags: list[str] | None = None,
+        text: str | None = None,
+        limit: int | None = None,
+    ) -> Found:
+        """Root posts, newest activity first. Every given tag must match; text is a case-insensitive substring
+        of the title or body."""
+        session = live_session(self.db, session.id)
+        limit = check_limit(limit)
+        where, args = [], []
+        if status is not None:
+            if status not in STATUSES:
+                raise BoardError("bad_request", f"status must be one of {', '.join(STATUSES)}")
+            where.append("p.status = ?")
+            args.append(status)
+        for tag in clean_tags(tags or []):
+            where.append("EXISTS (SELECT 1 FROM json_each(p.tags) WHERE value = ?)")
+            args.append(tag)
+        if text:
+            pattern = "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            where.append("(p.title LIKE ? ESCAPE '\\' OR p.body LIKE ? ESCAPE '\\')")
+            args += [pattern, pattern]
+        rows = self.db.conn.execute(FIND_SQL.format(where="".join(f" AND {w}" for w in where)), args)
+        found: list[Summary] = []
+        for r in rows:
+            if role_of(session, r) is None:
+                continue
+            if len(found) == limit:
+                return Found(found, True)
+            claimed, lease = claim_state(session, r)
+            found.append(Summary(
+                id=r["id"], title=r["title"], status=r["status"], tags=json.loads(r["tags"]),
+                author_name=r["author_name"], author_label=r["author_label"], preview=r["body"][:PREVIEW_CHARS],
+                comments=r["comments"], claimed=claimed, lease_expires_at=lease,
+                created_at=r["created_at"], last_activity_at=r["last_activity_at"],
+            ))
+        return Found(found, False)
 
     def watch(
         self,
