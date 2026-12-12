@@ -120,6 +120,9 @@ async def test_over_http(tmp_path):
     async with serve(app) as url:
         async with Client(url, auth=token_a) as client_a, Client(url, auth=token_b) as client_b:
             await scenario(db, Remote(client_a), Remote(client_b), b.id)
+            with pytest.raises(BoardError) as e:
+                await Remote(client_a).call("get_thread", id="p_missing")
+            assert e.value.code == "not_found"
             tools = {t.name: t for t in await client_a.list_tools()}
             assert set(tools) == {"post", "updates", "get_thread", "watch"}
             assert all(t.output_schema for t in tools.values())

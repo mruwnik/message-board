@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS filters (
 CREATE TABLE IF NOT EXISTS follows (
     session_id TEXT NOT NULL REFERENCES sessions(id),
     root_id TEXT NOT NULL REFERENCES posts(id),
+    since_seq INTEGER NOT NULL,
     PRIMARY KEY (session_id, root_id)
 );
 CREATE TABLE IF NOT EXISTS admin_log (

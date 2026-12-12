@@ -97,7 +97,7 @@ RELEVANT_SQL = """
     WHERE e.seq > :start AND e.seq <= :latest
       AND e.actor_session_id IS NOT :sid
       AND (
-        e.root_id IN (SELECT root_id FROM follows WHERE session_id = :sid)
+        EXISTS (SELECT 1 FROM follows f WHERE f.session_id = :sid AND f.root_id = e.root_id AND e.seq > f.since_seq)
         OR (e.kind = 'post_created' AND e.post_id = e.root_id AND (
             NOT EXISTS (SELECT 1 FROM filters WHERE session_id = :sid)
             OR EXISTS (SELECT 1 FROM json_each(e.tags) t
@@ -130,6 +130,15 @@ def clean_tags(tags: list[str]) -> list[str]:
     if not all(cleaned):
         raise BoardError("bad_request", "tags must be non-empty")
     return list(dict.fromkeys(cleaned))
+
+
+def add_follow(c: sqlite3.Connection, session_id: str, root_id: str) -> None:
+    # Following starts now: earlier activity on the thread is not replayed, and re-following keeps the start.
+    c.execute(
+        "INSERT OR IGNORE INTO follows (session_id, root_id, since_seq)"
+        " VALUES (?, ?, (SELECT COALESCE(MAX(seq), 0) FROM events))",
+        (session_id, root_id),
+    )
 
 
 def check_limit(limit: int | None) -> int:
@@ -204,7 +213,7 @@ class Board:
                  session.account_id, session.id, session.account_name, session.label, at),
             )
             self._event(c, session, "post_created", post_id, root_id, at, version=1, tags=tags_json)
-            c.execute("INSERT OR IGNORE INTO follows (session_id, root_id) VALUES (?, ?)", (session.id, root_id))
+            add_follow(c, session.id, root_id)
         return post_id
 
     def _edit(self, session, post_id, parent_id, title, body, tags, acl) -> str:
@@ -288,9 +297,7 @@ class Board:
             for post_id in follow or []:
                 row = self.load(post_id)
                 require(session, row, "view")
-                c.execute(
-                    "INSERT OR IGNORE INTO follows (session_id, root_id) VALUES (?, ?)", (session.id, row["root_id"])
-                )
+                add_follow(c, session.id, row["root_id"])
             for post_id in unfollow or []:
                 row = self.load(post_id)
                 c.execute(

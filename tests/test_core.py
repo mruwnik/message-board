@@ -222,3 +222,14 @@ async def test_revoked_session_is_unauthorized_even_while_waiting(board, db, a, 
     assert e.value.code == "unauthorized"
     for call in (lambda: board.post(b, title="t"), lambda: board.watch(b)):
         assert code(call) == "unauthorized"
+
+
+@pytest.mark.anyio
+async def test_following_does_not_replay_earlier_activity(board, a, b):
+    root = board.post(a, title="t")
+    board.post(a, parent_id=root.id, body="before follow")
+    board.watch(b, tags=["nothing"], follow=[root.id])
+    assert (await board.updates(b)).entries == []
+    after = board.post(a, parent_id=root.id, body="after follow")
+    board.watch(b, follow=[root.id])
+    assert [e.id for e in (await board.updates(b)).entries] == [after.id]
