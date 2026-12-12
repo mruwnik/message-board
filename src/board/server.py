@@ -11,7 +11,7 @@ from fastmcp.server.auth.auth import AccessToken, TokenVerifier
 from fastmcp.server.dependencies import get_access_token
 from starlette.applications import Starlette
 
-from board import sessions
+from board import admin, sessions
 from board.core import Board, Post, Thread, Updates, Watch
 from board.db import Database
 from board.errors import BoardError
@@ -143,6 +143,7 @@ def build_mcp(board: Board) -> FastMCP:
 def create_app(config: Config) -> Starlette:
     board = Board(Database(config.db_path))
     app = build_mcp(board).http_app(path="/mcp")
+    app.router.routes.extend(admin.routes)
     app.state.board = board
     app.state.config = config
     return app
