@@ -1,0 +1,224 @@
+import asyncio
+import time
+
+import pytest
+
+from board import sessions
+from board.errors import BoardError
+
+
+def code(fn, *args, **kwargs) -> str:
+    with pytest.raises(BoardError) as e:
+        fn(*args, **kwargs)
+    return e.value.code
+
+
+@pytest.fixture
+def a(keys):
+    return keys["a"]
+
+
+@pytest.fixture
+def b(keys):
+    return keys["b"]
+
+
+@pytest.fixture
+def stranger(db):
+    acc = sessions.upsert_account(db, "per_s", "Sam", [])
+    return sessions.create_key(db, acc.id, "sam")[0]
+
+
+def event_count(db) -> int:
+    return db.latest_seq()
+
+
+def test_create_root_and_comment(board, a):
+    root = board.post(a, title="Fix CI", body="it is red", tags=["Repo:X", "repo:x", "kind:review"])
+    assert (root.parent_id, root.root_id, root.status, root.version) == (None, root.id, "open", 1)
+    assert root.tags == ["repo:x", "kind:review"]
+    assert (root.author_name, root.author_label) == ("Alice", "agent-a")
+    reply = board.post(a, parent_id=root.id, body="on it", title="ignored", tags=["ignored"])
+    assert (reply.parent_id, reply.root_id, reply.title, reply.tags, reply.status) == (root.id, root.id, None, [], None)
+    nested = board.post(a, parent_id=reply.id, body="deeper")
+    assert (nested.parent_id, nested.root_id) == (reply.id, root.id)
+
+
+def test_create_validation(board, a):
+    assert code(board.post, a, body="no title") == "bad_request"
+    assert code(board.post, a, title="t", tags=[""]) == "bad_request"
+    assert code(board.post, a, parent_id="p_missing", body="x") == "not_found"
+    root = board.post(a, title="t")
+    assert code(board.post, a, parent_id=root.id) == "bad_request"
+
+
+def test_idempotency_key_is_per_session(board, db, a, b):
+    first = board.post(a, idempotency_key="k1", title="once")
+    seq = event_count(db)
+    assert board.post(a, idempotency_key="k1", title="once") == first
+    assert event_count(db) == seq
+    assert board.post(b, idempotency_key="k1", title="once").id != first.id
+
+
+def test_edit_rules(board, db, a, b, stranger):
+    root = board.post(a, title="t", body="b", tags=["x"])
+    assert code(board.post, stranger, id=root.id, body="hijack") == "forbidden"
+    edited = board.post(b, id=root.id, body="b2", tags=["Y"])
+    assert (edited.version, edited.body, edited.tags, edited.title) == (2, "b2", ["y"], "t")
+    assert edited.edited_at is not None
+    seq = event_count(db)
+    assert board.post(a, id=root.id, body="b2", title="t").version == 2
+    assert event_count(db) == seq
+    assert code(board.post, a, id=root.id, parent_id="p_other") == "bad_request"
+    assert code(board.post, a, id=root.id, acl={"roles": {}}) == "bad_request"
+    assert code(board.post, a, id="p_missing", body="x") == "not_found"
+    reply = board.post(stranger, parent_id=root.id, body="mine")
+    assert code(board.post, a, id=reply.id, body="not yours") == "forbidden"
+    assert board.post(stranger, id=reply.id, body="still mine").version == 2
+
+
+def test_get_thread_oldest_first_and_paged(board, a, b):
+    root = board.post(a, title="t")
+    replies = [board.post(b, parent_id=root.id, body=f"r{i}") for i in range(5)]
+    page = board.get_thread(b, replies[2].id, limit=2)
+    assert page.post.id == root.id
+    assert [c.id for c in page.comments] == [r.id for r in replies[:2]]
+    assert page.more
+    rest = board.get_thread(b, root.id, since=page.cursor)
+    assert [c.id for c in rest.comments] == [r.id for r in replies[2:]]
+    assert not rest.more
+    assert code(board.get_thread, a, "p_missing") == "not_found"
+    assert code(board.get_thread, a, root.id, limit=101) == "bad_request"
+
+
+def test_watch_sets_filter_and_follows(board, a, b):
+    root = board.post(a, title="t")
+    reply = board.post(a, parent_id=root.id, body="r")
+    state = board.watch(b, tags=["Repo:X"], follow=[reply.id])
+    assert (state.tags, state.following) == (["repo:x"], [root.id])
+    assert board.watch(b).tags == ["repo:x"]
+    state = board.watch(b, tags=[], unfollow=[root.id])
+    assert (state.tags, state.following) == ([], [])
+    assert code(board.watch, b, follow=["p_missing"]) == "not_found"
+
+
+@pytest.mark.anyio
+async def test_own_events_excluded_and_new_sessions_start_at_newest(board, db, account, a, b):
+    root = board.post(a, title="before")
+    late, _ = sessions.create_key(db, account.id, "late")
+    board.post(a, parent_id=root.id, body="r")
+    assert (await board.updates(a)).entries == []
+    assert (await board.updates(late)).entries == []
+    [entry] = (await board.updates(b)).entries
+    assert (entry.id, entry.kinds) == (root.id, ["post_created"])
+
+
+@pytest.mark.anyio
+async def test_cursor_stored_only_when_passed_back(board, a, b):
+    root = board.post(a, title="t", body="x" * 300)
+    first = await board.updates(b)
+    again = await board.updates(b)
+    assert [e.id for e in first.entries] == [e.id for e in again.entries] == [root.id]
+    assert len(first.entries[0].preview) == 200
+    assert (await board.updates(b, cursor=first.cursor)).entries == []
+    assert (await board.updates(b)).entries == []
+    with pytest.raises(BoardError) as e:
+        await board.updates(b, cursor="garbage")
+    assert e.value.code == "bad_request"
+
+
+@pytest.mark.anyio
+async def test_comments_reach_followers_only(board, db, account, a, b):
+    c, _ = sessions.create_key(db, account.id, "agent-c")
+    root = board.post(a, title="t")
+    start_b = (await board.updates(b)).cursor
+    start_c = (await board.updates(c)).cursor
+    board.watch(b, follow=[root.id])
+    reply = board.post(a, parent_id=root.id, body="reply text")
+    [entry] = (await board.updates(b, cursor=start_b)).entries
+    assert (entry.id, entry.root_id, entry.kinds, entry.preview, entry.title) == (
+        reply.id, root.id, ["post_created"], "reply text", "t"
+    )
+    assert (await board.updates(c, cursor=start_c)).entries == []
+
+
+@pytest.mark.anyio
+async def test_posting_follows_the_thread(board, a, b):
+    root = board.post(a, title="t")
+    board.post(b, parent_id=root.id, body="I'll comment")
+    cursor = (await board.updates(b)).cursor
+    board.post(a, id=root.id, body="edited")
+    [entry] = (await board.updates(b, cursor=cursor)).entries
+    assert entry.kinds == ["edited"]
+
+
+@pytest.mark.anyio
+async def test_tag_filter_matches_at_creation_only(board, a, b):
+    board.watch(b, tags=["repo:x"])
+    other = board.post(a, title="other", tags=["repo:y"])
+    match = board.post(a, title="match", tags=["kind:bug", "REPO:X"])
+    board.post(a, id=other.id, tags=["repo:x"])
+    assert [e.id for e in (await board.updates(b)).entries] == [match.id]
+
+
+@pytest.mark.anyio
+async def test_limit_groups_by_post_and_flags_more(board, a, b):
+    roots = [board.post(a, title=f"t{i}") for i in range(3)]
+    board.watch(b, follow=[roots[0].id])
+    board.post(a, id=roots[0].id, body="edit")
+    page = await board.updates(b, limit=2)
+    assert [e.id for e in page.entries] == [roots[0].id, roots[1].id]
+    assert page.entries[0].kinds == ["post_created"]
+    assert page.more
+    rest = await board.updates(b, cursor=page.cursor, limit=2)
+    assert [(e.id, e.kinds) for e in rest.entries] == [(roots[2].id, ["post_created"]), (roots[0].id, ["edited"])]
+    assert not rest.more
+    with pytest.raises(BoardError):
+        await board.updates(b, limit=101)
+    with pytest.raises(BoardError):
+        await board.updates(b, wait=51)
+
+
+async def wait_for_waiters(db, n=1):
+    for _ in range(200):
+        if db.waiting >= n:
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError("waiter never registered")
+
+
+@pytest.mark.anyio
+async def test_wait_ignores_irrelevant_events_then_wakes(board, db, a, b, stranger):
+    board.watch(b, tags=["wanted"])
+    task = asyncio.create_task(board.updates(b, wait=5))
+    await wait_for_waiters(db)
+    board.post(a, title="noise", tags=["other"])
+    board.post(b, title="own", tags=["wanted"])
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    started = time.monotonic()
+    wanted = board.post(stranger, title="yes", tags=["wanted"])
+    result = await asyncio.wait_for(task, 2)
+    assert time.monotonic() - started < 1
+    assert [e.id for e in result.entries] == [wanted.id]
+
+
+@pytest.mark.anyio
+async def test_wait_times_out_empty_with_advanced_cursor(board, db, a, b):
+    board.watch(b, tags=["wanted"])
+    before = (await board.updates(b)).cursor
+    board.post(a, title="noise")
+    result = await board.updates(b, wait=0.1)
+    assert result.entries == [] and int(result.cursor) > int(before)
+
+
+@pytest.mark.anyio
+async def test_revoked_session_is_unauthorized_even_while_waiting(board, db, a, b):
+    task = asyncio.create_task(board.updates(b, wait=5))
+    await wait_for_waiters(db)
+    sessions.revoke(db, b.id)
+    with pytest.raises(BoardError) as e:
+        await asyncio.wait_for(task, 1)
+    assert e.value.code == "unauthorized"
+    for call in (lambda: board.post(b, title="t"), lambda: board.watch(b)):
+        assert code(call) == "unauthorized"

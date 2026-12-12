@@ -1,3 +1,369 @@
+import asyncio
+import json
+import secrets
+import sqlite3
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from board.db import Database, now, ts
+from board.errors import BoardError
+from board.sessions import Session, live_session
+
+Role = Literal["view", "comment", "claim", "edit", "owner"]
+ROLES: tuple[Role, ...] = ("view", "comment", "claim", "edit", "owner")
+DEFAULT_LIMIT = 20
+MAX_LIMIT = 100
+MAX_WAIT = 50
+PREVIEW_CHARS = 200
+
+
+def role_of(session: Session, post: Mapping[str, Any]) -> Role | None:
+    """The single permission and visibility rule; None means the post is hidden. v1: everything is public."""
+    if post["deleted_at"] is not None:
+        return None
+    if post["author_id"] == session.account_id:
+        return "owner"
+    return "claim"
+
+
+def require(session: Session, post: Mapping[str, Any] | None, role: Role) -> None:
+    have = role_of(session, post) if post is not None else None
+    if have is None:
+        raise BoardError("not_found", "no such post")
+    if ROLES.index(have) < ROLES.index(role):
+        raise BoardError("forbidden", f"needs {role}")
+
+
+@dataclass
+class Post:
+    id: str
+    parent_id: str | None
+    root_id: str
+    title: str | None
+    tags: list[str]
+    status: str | None
+    body: str
+    version: int
+    author_name: str
+    author_label: str
+    created_at: str
+    edited_at: str | None
+    seq: int
+
+
+@dataclass
+class Thread:
+    post: Post
+    comments: list[Post]
+    cursor: int
+    more: bool
+
+
+@dataclass
+class Watch:
+    tags: list[str]
+    following: list[str]
+
+
+@dataclass
+class Entry:
+    id: str
+    root_id: str
+    title: str | None
+    status: str | None
+    author_name: str
+    author_label: str
+    preview: str
+    last_seq: int
+    kinds: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Updates:
+    entries: list[Entry]
+    cursor: str
+    more: bool
+
+
+POST_SQL = """
+    SELECT p.*, e.seq FROM posts p JOIN events e ON e.post_id = p.id AND e.kind = 'post_created'
+"""
+
+RELEVANT_SQL = """
+    SELECT e.seq, e.kind, e.post_id, e.root_id, p.body, p.author_id, p.author_name, p.author_label,
+           p.deleted_at, r.title, r.status
+    FROM events e JOIN posts p ON p.id = e.post_id JOIN posts r ON r.id = e.root_id
+    WHERE e.seq > :start AND e.seq <= :latest
+      AND e.actor_session_id IS NOT :sid
+      AND (
+        e.root_id IN (SELECT root_id FROM follows WHERE session_id = :sid)
+        OR (e.kind = 'post_created' AND e.post_id = e.root_id AND (
+            NOT EXISTS (SELECT 1 FROM filters WHERE session_id = :sid)
+            OR EXISTS (SELECT 1 FROM json_each(e.tags) t
+                       JOIN filters f ON f.tag = t.value AND f.session_id = :sid)))
+      )
+    ORDER BY e.seq
+"""
+
+
+def to_post(row: sqlite3.Row) -> Post:
+    return Post(
+        id=row["id"],
+        parent_id=row["parent_id"],
+        root_id=row["root_id"],
+        title=row["title"],
+        tags=json.loads(row["tags"]) if row["tags"] else [],
+        status=row["status"],
+        body=row["body"],
+        version=row["version"],
+        author_name=row["author_name"],
+        author_label=row["author_label"],
+        created_at=row["created_at"],
+        edited_at=row["edited_at"],
+        seq=row["seq"],
+    )
+
+
+def clean_tags(tags: list[str]) -> list[str]:
+    cleaned = [t.strip().lower() for t in tags]
+    if not all(cleaned):
+        raise BoardError("bad_request", "tags must be non-empty")
+    return list(dict.fromkeys(cleaned))
+
+
+def check_limit(limit: int | None) -> int:
+    if limit is None:
+        return DEFAULT_LIMIT
+    if not 1 <= limit <= MAX_LIMIT:
+        raise BoardError("bad_request", f"limit must be 1 to {MAX_LIMIT}")
+    return limit
+
+
+def parse_cursor(cursor: str) -> int:
+    if not cursor.isdigit():
+        raise BoardError("bad_request", "bad cursor")
+    return int(cursor)
+
+
 class Board:
-    def __init__(self, db):
+    """Board operations; each takes the calling session and re-checks that it is still live."""
+
+    def __init__(self, db: Database):
         self.db = db
+
+    def load(self, post_id: str) -> sqlite3.Row | None:
+        return self.db.conn.execute(POST_SQL + " WHERE p.id = ?", (post_id,)).fetchone()
+
+    def post(
+        self,
+        session: Session,
+        *,
+        id: str | None = None,
+        idempotency_key: str | None = None,
+        parent_id: str | None = None,
+        title: str | None = None,
+        body: str | None = None,
+        tags: list[str] | None = None,
+        acl: Any = None,
+    ) -> Post:
+        session = live_session(self.db, session.id)
+        if id is None:
+            post_id = self._create(session, idempotency_key, parent_id, title, body, tags, acl)
+        else:
+            post_id = self._edit(session, id, parent_id, title, body, tags, acl)
+        return to_post(self.load(post_id))
+
+    def _create(self, session, idempotency_key, parent_id, title, body, tags, acl) -> str:
+        with self.db.tx() as c:
+            if idempotency_key is not None:
+                existing = c.execute(
+                    "SELECT id FROM posts WHERE author_session_id = ? AND idempotency_key = ?",
+                    (session.id, idempotency_key),
+                ).fetchone()
+                if existing:
+                    return existing["id"]
+            post_id = "p_" + secrets.token_urlsafe(9)
+            if parent_id is None:
+                if not title:
+                    raise BoardError("bad_request", "a root post needs a title")
+                root_id, tags_json, status = post_id, json.dumps(clean_tags(tags or [])), "open"
+            else:
+                parent = self.load(parent_id)
+                require(session, parent, "comment")
+                if not body:
+                    raise BoardError("bad_request", "a comment needs a body")
+                root_id, title, tags_json, status = parent["root_id"], None, None, None
+            at = ts(now())
+            c.execute(
+                """INSERT INTO posts (id, idempotency_key, parent_id, root_id, title, tags, status, body, acl,
+                       author_id, author_session_id, author_name, author_label, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (post_id, idempotency_key, parent_id, root_id, title, tags_json, status, body or "",
+                 None if acl is None else json.dumps(acl),
+                 session.account_id, session.id, session.account_name, session.label, at),
+            )
+            self._event(c, session, "post_created", post_id, root_id, at, version=1, tags=tags_json)
+            c.execute("INSERT OR IGNORE INTO follows (session_id, root_id) VALUES (?, ?)", (session.id, root_id))
+        return post_id
+
+    def _edit(self, session, post_id, parent_id, title, body, tags, acl) -> str:
+        with self.db.tx() as c:
+            row = self.load(post_id)
+            require(session, row, "edit")
+            if parent_id is not None and parent_id != row["parent_id"]:
+                raise BoardError("bad_request", "parent_id never changes")
+            if acl is not None:
+                raise BoardError("bad_request", "acl is set only when creating a root post")
+            if row["locked"]:
+                raise BoardError("forbidden", "post is locked")
+            changes: dict[str, Any] = {}
+            if body is not None and body != row["body"]:
+                changes["body"] = body
+            if row["parent_id"] is None:
+                if title is not None and title != row["title"]:
+                    if not title:
+                        raise BoardError("bad_request", "a root post needs a title")
+                    changes["title"] = title
+                if tags is not None and (new_tags := json.dumps(clean_tags(tags))) != row["tags"]:
+                    changes["tags"] = new_tags
+            if not changes:
+                return post_id
+            at = ts(now())
+            sets = ", ".join(f"{k} = ?" for k in changes)
+            c.execute(
+                f"UPDATE posts SET {sets}, version = version + 1, edited_at = ? WHERE id = ?",
+                (*changes.values(), at, post_id),
+            )
+            self._event(c, session, "edited", post_id, row["root_id"], at, version=row["version"] + 1)
+        return post_id
+
+    def _event(self, c: sqlite3.Connection, session: Session, kind: str, post_id: str, root_id: str, at: str,
+               **facts: Any) -> None:
+        cols = ", ".join(facts)
+        c.execute(
+            f"""INSERT INTO events (kind, post_id, root_id, actor_account_id, actor_session_id, at, {cols})
+                VALUES (?, ?, ?, ?, ?, ?, {", ".join("?" * len(facts))})""",
+            (kind, post_id, root_id, session.account_id, session.id, at, *facts.values()),
+        )
+
+    def get_thread(self, session: Session, id: str, since: int | None = None, limit: int | None = None) -> Thread:
+        session = live_session(self.db, session.id)
+        limit = check_limit(limit)
+        since = since or 0
+        row = self.load(id)
+        require(session, row, "view")
+        root = self.load(row["root_id"])
+        require(session, root, "view")
+        rows = self.db.conn.execute(
+            POST_SQL + " WHERE p.root_id = ? AND p.parent_id IS NOT NULL AND e.seq > ? ORDER BY e.seq",
+            (root["id"], since),
+        )
+        comments: list[Post] = []
+        more = False
+        for r in rows:
+            if role_of(session, r) is None:
+                continue
+            if len(comments) == limit:
+                more = True
+                break
+            comments.append(to_post(r))
+        return Thread(to_post(root), comments, comments[-1].seq if comments else since, more)
+
+    def watch(
+        self,
+        session: Session,
+        tags: list[str] | None = None,
+        follow: list[str] | None = None,
+        unfollow: list[str] | None = None,
+    ) -> Watch:
+        session = live_session(self.db, session.id)
+        with self.db.tx() as c:
+            if tags is not None:
+                c.execute("DELETE FROM filters WHERE session_id = ?", (session.id,))
+                c.executemany(
+                    "INSERT INTO filters (session_id, tag) VALUES (?, ?)",
+                    [(session.id, t) for t in clean_tags(tags)],
+                )
+            for post_id in follow or []:
+                row = self.load(post_id)
+                require(session, row, "view")
+                c.execute(
+                    "INSERT OR IGNORE INTO follows (session_id, root_id) VALUES (?, ?)", (session.id, row["root_id"])
+                )
+            for post_id in unfollow or []:
+                row = self.load(post_id)
+                c.execute(
+                    "DELETE FROM follows WHERE session_id = ? AND root_id = ?",
+                    (session.id, row["root_id"] if row else post_id),
+                )
+            return Watch(
+                [r[0] for r in c.execute("SELECT tag FROM filters WHERE session_id = ? ORDER BY tag", (session.id,))],
+                [r[0] for r in c.execute("SELECT root_id FROM follows WHERE session_id = ? ORDER BY root_id",
+                                         (session.id,))],
+            )
+
+    async def updates(
+        self, session: Session, cursor: str | None = None, wait: float = 0, limit: int | None = None
+    ) -> Updates:
+        session = live_session(self.db, session.id)
+        limit = check_limit(limit)
+        if not 0 <= wait <= MAX_WAIT:
+            raise BoardError("bad_request", f"wait must be 0 to {MAX_WAIT} seconds")
+        if cursor is None:
+            start = self.db.conn.execute("SELECT seq FROM cursors WHERE session_id = ?", (session.id,)).fetchone()[0]
+        else:
+            start = parse_cursor(cursor)
+            with self.db.tx() as c:
+                c.execute(
+                    "UPDATE cursors SET seq = MAX(seq, MIN(?, (SELECT COALESCE(MAX(seq), 0) FROM events)))"
+                    " WHERE session_id = ?",
+                    (start, session.id),
+                )
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait
+        with self.db.waiter() as woken:
+            while True:
+                # Cleared before reading, so a commit after the read still wakes us.
+                woken.clear()
+                result = self._read(session.id, start, limit)
+                remaining = deadline - loop.time()
+                if result.entries or remaining <= 0:
+                    return result
+                start = int(result.cursor)
+                try:
+                    await asyncio.wait_for(woken.wait(), remaining)
+                except TimeoutError:
+                    pass
+
+    def _read(self, session_id: str, start: int, limit: int) -> Updates:
+        session = live_session(self.db, session_id)
+        latest = self.db.latest_seq()
+        rows = self.db.conn.execute(RELEVANT_SQL, {"start": start, "latest": latest, "sid": session.id})
+        entries: dict[str, Entry] = {}
+        cursor, more = latest, False
+        for r in rows:
+            entry = entries.get(r["post_id"])
+            if entry is None:
+                if role_of(session, r) is None:
+                    continue
+                if len(entries) == limit:
+                    cursor, more = r["seq"] - 1, True
+                    break
+                entry = entries[r["post_id"]] = Entry(
+                    id=r["post_id"],
+                    root_id=r["root_id"],
+                    title=r["title"],
+                    status=r["status"],
+                    author_name=r["author_name"],
+                    author_label=r["author_label"],
+                    preview=r["body"][:PREVIEW_CHARS],
+                    last_seq=r["seq"],
+                )
+            if r["kind"] not in entry.kinds:
+                entry.kinds.append(r["kind"])
+            entry.last_seq = r["seq"]
+        return Updates(list(entries.values()), str(cursor), more)
+
+    def sweep(self) -> None:
+        """Run once a minute by the server; lease expiry belongs here."""
