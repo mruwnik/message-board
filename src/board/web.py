@@ -18,12 +18,12 @@ import httpx
 import httpx2
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
 from board import sessions
-from board.admin import cookie_session, endpoint
+from board.admin import cookie_session, endpoint, read_capped
 from board.core import STATUSES
 from board.db import now, ts
 from board.errors import BoardError
@@ -80,10 +80,11 @@ class Admin:
             self.checked = (client_id, time.monotonic() + REGISTERED_TTL)
             return client_id
 
-    def forget(self) -> None:
-        self.checked = None
-        if not self.config.client_id:
-            self.state_file.unlink(missing_ok=True)
+    async def forget(self) -> None:
+        async with self.lock:
+            self.checked = None
+            if not self.config.client_id:
+                self.state_file.unlink(missing_ok=True)
 
     def load(self) -> str | None:
         try:
@@ -343,8 +344,8 @@ async def list_keys(request: Request) -> JSONResponse:
 async def create_key(request: Request) -> JSONResponse:
     session = web_session(request)
     try:
-        body = await request.json()
-    except ValueError:
+        body = json.loads(await read_capped(request))
+    except (ValueError, ClientDisconnect):
         raise BoardError("bad_request", "body must be JSON") from None
     label, days = (body.get("label"), body.get("days", 30)) if isinstance(body, dict) else (None, None)
     if not isinstance(label, str) or label.startswith("web-"):
@@ -392,7 +393,7 @@ def routes(admin: Admin) -> list[Route]:
     async def callback(request: Request) -> Response:
         state = request.query_params.get("state", "")
         cookie = request.cookies.get(LOGIN_COOKIE, "")
-        if not (state and cookie and secrets.compare_digest(state, cookie)):
+        if not (state and cookie and secrets.compare_digest(state.encode(), cookie.encode())):
             return refusal("This login link is not from this browser. Log in again.", 400)
         pending = admin.finish(state)
         if pending is None:
@@ -400,7 +401,8 @@ def routes(admin: Admin) -> list[Route]:
         verifier, client_id, next_path = pending
         if "code" not in request.query_params:
             if request.query_params.get("error") in REJECTED_CLIENT:
-                admin.forget()
+                # Anyone can forge this redirect, so it only makes the next login probe, never re-register.
+                admin.checked = None
             return refusal("admin did not log you in. Log in again.", 400)
         try:
             async with httpx.AsyncClient(timeout=15) as http:
@@ -413,7 +415,7 @@ def routes(admin: Admin) -> list[Route]:
                 if response.headers.get("content-type", "").startswith("application/json") and (
                     response.json().get("error") in REJECTED_CLIENT
                 ):
-                    admin.forget()
+                    await admin.forget()
                 log.warning("admin token exchange failed with %s", response.status_code)
                 return refusal("admin did not log you in. Log in again.", 502)
             profile, teams = await whoami(admin.resource, response.json()["access_token"])

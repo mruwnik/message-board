@@ -205,6 +205,7 @@ async def test_consent_post_needs_origin_csrf_and_the_same_session(config):
             (data, {**as_header(jar), "Origin": "https://evil.example"}),
             (data, as_header(jar)),
             ({**data, "csrf": ""}, {**as_header(jar), **origin}),
+            ({**data, "csrf": "\u00e9"}, {**as_header(jar), **origin}),
             ({k: v for k, v in data.items() if k != "csrf"}, {**as_header(jar), **origin}),
             (data, {**as_header(relogged), **origin}),
         ]

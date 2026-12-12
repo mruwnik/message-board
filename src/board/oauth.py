@@ -270,7 +270,7 @@ Approving sends it a key and returns you to <strong>{html.escape(target.netloc)}
             return refusal("This approval did not come from your board session.", 403)
         form = await request.form()
         req, csrf, label = form.get("req"), form.get("csrf"), form.get("label")
-        if not (isinstance(req, str) and isinstance(csrf, str) and hmac.compare_digest(csrf, self.csrf(req, session.id))):
+        if not (isinstance(req, str) and isinstance(csrf, str) and hmac.compare_digest(csrf.encode(), self.csrf(req, session.id).encode())):
             return refusal("This approval did not come from your board session.", 403)
         pending = self.live(req, request)
         if pending is None:

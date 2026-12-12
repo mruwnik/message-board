@@ -174,6 +174,7 @@ async def test_state_mismatch_rejected(config):
             assert sessions.WEB_COOKIE not in set_cookies(done)
         tampered = callback.replace("state=", "state=x")
         assert (await http.get(tampered, headers=cookies)).status_code == 400
+        assert (await http.get("/auth/callback?state=%C3%A9", headers=cookies)).status_code == 400
 
 
 @pytest.mark.anyio
@@ -221,7 +222,16 @@ async def test_registration_check_is_cached(config, monkeypatch):
     async with running(config, port) as (app, http):
         for _ in range(3):
             assert sessions.WEB_COOKIE in set_cookies(await log_in(http))
-    assert len(probes) == 1
+        assert len(probes) == 1
+        # Anyone can forge this redirect, so it only makes the next login ask admin again.
+        client_id = json.loads(Path(config.state_path).read_text())["client_id"]
+        callback, cookies = await start_login(http)
+        state = parse_qs(urlparse(callback).query)["state"][0]
+        forged = await http.get("/auth/callback", params={"state": state, "error": "invalid_client"}, headers=cookies)
+        assert forged.status_code == 400
+        assert sessions.WEB_COOKIE in set_cookies(await log_in(http))
+        assert len(probes) == 2
+        assert json.loads(Path(config.state_path).read_text())["client_id"] == client_id
 
 
 @pytest.mark.anyio
@@ -292,6 +302,8 @@ async def test_keys(config):
             assert revoke.status_code == 403
         for bad_body in ({"label": "Bad Label"}, {"label": "big", "days": 10**12}, {"label": "web-9"}):
             assert (await http.post("/api/keys", json=bad_body, headers={**cookie, **origin})).status_code == 400
+        huge = json.dumps({"label": "big", "pad": "x" * (2 * 1024 * 1024)})
+        assert (await http.post("/api/keys", content=huge, headers={**cookie, **origin})).status_code == 400
 
         db = app.state.board.db
         other = sessions.upsert_account(db, "per_other", "Other", ["agents"])

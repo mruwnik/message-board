@@ -17,6 +17,8 @@ from board.errors import BoardError
 from board.sessions import ADMIN_COOKIE, WEB_COOKIE, Session
 
 ADMIN_LIFETIME = timedelta(hours=1)
+# Room for the largest legal post even if every character arrives JSON-escaped.
+MAX_REQUEST_BYTES = 1024 * 1024
 STATUS = {"bad_request": 400, "unauthorized": 401, "forbidden": 403, "not_found": 404, "conflict": 409}
 SESSIONS_SQL = """
     SELECT s.id, s.account_id, a.name AS account_name, s.label, s.kind,
@@ -24,6 +26,18 @@ SESSIONS_SQL = """
     FROM sessions s JOIN accounts a ON a.id = s.account_id WHERE 1"""
 
 Handler = Callable[[Request], Awaitable[JSONResponse]]
+
+
+async def read_capped(request: Request) -> bytes:
+    too_large = BoardError("bad_request", f"request body is over {MAX_REQUEST_BYTES} bytes")
+    if int(request.headers.get("content-length") or 0) > MAX_REQUEST_BYTES:
+        raise too_large
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > MAX_REQUEST_BYTES:
+            raise too_large
+    return bytes(body)
 
 
 def endpoint(write: bool) -> Callable[[Handler], Handler]:
