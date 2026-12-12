@@ -265,7 +265,12 @@ async def test_oauth_session_has_no_admin_rights(config):
         ):
             assert (await http.get("/admin/api/sessions", headers=credentials)).status_code == 401
             assert (await http.post("/admin/session", headers={**credentials, **origin})).status_code == 401
-        assert (await http.post("/admin/session", headers={**as_header(jar), **origin})).status_code == 200
+        started = await http.post("/admin/session", headers={**as_header(jar), **origin})
+        assert started.status_code == 200
+        # Only key sessions are bearer tokens, so a browser or admin cookie value is no MCP credential.
+        assert await mcp_status(http, token) != 401
+        for cookie_token in (jar[sessions.WEB_COOKIE], set_cookies(started)[sessions.ADMIN_COOKIE]):
+            assert await mcp_status(http, cookie_token) == 401
 
 
 @pytest.mark.anyio

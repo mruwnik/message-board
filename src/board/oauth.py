@@ -184,6 +184,9 @@ class Provider(OAuthProvider):
             session = sessions.authenticate(self.db, token)
         except BoardError:
             return None
+        # Web and admin tokens share the prefix but stay cookie-only, or a session kind could not bound rights.
+        if session.kind != "key":
+            return None
         # client_id carries the session id: tools find their caller by it.
         return AccessToken(
             token=token, client_id=session.id, scopes=[], expires_at=int(session.expires_at.timestamp())
