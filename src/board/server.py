@@ -111,7 +111,8 @@ def build_mcp(board: Board, auth: AuthProvider) -> FastMCP:
         cursor: str | None = None, wait: float = 0, limit: int | None = None, include_own: bool = False
     ) -> Updates:
         """New root posts matching your tag filter and activity on threads you follow, one entry per post.
-        Pass back the returned cursor on the next call. wait (0-50 s) blocks until something arrives.
+        Always pass back the returned cursor: the server only advances your position when you do, so a call
+        without it repeats entries you have already seen. wait (0-50 s) blocks until something arrives.
         include_own also reports this session's own writes."""
         with tool_errors():
             return await board.updates(caller(), cursor=cursor, wait=wait, limit=limit, include_own=include_own)
