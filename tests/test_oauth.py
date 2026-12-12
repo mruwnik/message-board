@@ -12,7 +12,9 @@ from fastmcp.client.auth import OAuth
 from mcp.shared.auth import AuthorizationCodeResult
 
 from board import sessions
+from board.server import create_app
 from board.web import challenge
+from test_acceptance import free_port, serve
 from test_web import admin, as_header, config, log_in, running, set_cookies, stub_admin  # noqa: F401
 
 REDIRECT = "http://localhost:9999/callback"
@@ -325,3 +327,70 @@ async def test_fastmcp_client_logs_in(config):
             assert (await agent.call_tool("updates", {})).structured_content is not None
         label = app.state.board.db.conn.execute("SELECT label FROM sessions WHERE kind = 'key'").fetchone()[0]
         assert label == "fastmcp-test"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("proxy_headers", [
+    {"Host": "127.0.0.1:8000"},
+    {"Host": "board.example"},
+    {"Host": "127.0.0.1:8000", "X-Forwarded-Proto": "https", "X-Forwarded-Host": "board.example"},
+])
+async def test_urls_and_cookies_come_from_base_url_behind_a_tls_proxy(config, proxy_headers):
+    """uvicorn sees plain http with whatever Host traefik forwards; none of that may reach a URL or cookie."""
+    base = "https://board.example"
+
+    def secure_cookies(response: httpx.Response) -> dict[str, str]:
+        for header in response.headers.get_list("set-cookie"):
+            assert "secure" in {p.strip().lower() for p in header.split(";")}, header
+        return set_cookies(response)
+
+    def ours(location: str) -> str:
+        """A Location on the board is relative or under base; returns its path and query."""
+        assert (location.startswith("/") and not location.startswith("//")) or location.startswith(f"{base}/"), location
+        parts = urlsplit(location)
+        return f"{parts.path}?{parts.query}" if parts.query else parts.path
+
+    port = free_port()
+    async with serve(create_app(replace(config, base_url=base)), port):
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", headers=proxy_headers, timeout=10) as http:
+            refused = await http.post("/mcp", json={})
+            assert refused.status_code == 401
+            metadata_url = f"{base}/.well-known/oauth-protected-resource/mcp"
+            assert f'resource_metadata="{metadata_url}"' in refused.headers["www-authenticate"]
+
+            resource = (await http.get("/.well-known/oauth-protected-resource/mcp")).json()
+            assert resource["resource"] == f"{base}/mcp"
+            assert [s.rstrip("/") for s in resource["authorization_servers"]] == [base]
+            server = (await http.get("/.well-known/oauth-authorization-server")).json()
+            assert server["issuer"].rstrip("/") == base
+            for key in ("authorization_endpoint", "token_endpoint", "registration_endpoint"):
+                assert server[key].startswith(f"{base}/"), key
+
+            to_admin = await http.get("/login")
+            assert parse_qs(urlsplit(to_admin.headers["location"]).query)["redirect_uri"] == [f"{base}/auth/callback"]
+            callback = httpx.get(to_admin.headers["location"]).headers["location"]
+            assert callback.startswith(f"{base}/auth/callback?")
+            done = await http.get(ours(callback), headers=as_header(secure_cookies(to_admin)))
+            assert done.status_code == 303
+            ours(done.headers["location"])
+            jar = {sessions.WEB_COOKIE: secure_cookies(done)[sessions.WEB_COOKIE]}
+
+            client = (await register(http)).json()
+            started = await start(http, client, secrets.token_urlsafe(48), jar)
+            assert started.headers["location"].startswith(f"{base}/oauth/consent?")
+            secure_cookies(started)
+
+            for origin, status in ((base, 200), (f"http://127.0.0.1:{port}", 403), ("http://board.example", 403)):
+                tool = await http.post("/api/tools/find_posts", json={}, headers={**as_header(jar), "Origin": origin})
+                assert tool.status_code == status, origin
+            cross = await http.post("/logout", headers={**as_header(jar), "Origin": "http://board.example"})
+            assert cross.status_code == 403
+            logout = await http.post("/logout", headers={**as_header(jar), "Origin": base})
+            assert logout.status_code == 303
+            ours(logout.headers["location"])
+            secure_cookies(logout)
+
+            for path in ("/login/", "/mcp/", "/keys/", "/.well-known/oauth-authorization-server/"):
+                response = await http.get(path)
+                if "location" in response.headers:
+                    ours(response.headers["location"])

@@ -213,6 +213,9 @@ def create_app(config: Config) -> Starlette:
     login = web.Admin(config)
     mcp = build_mcp(board, oauth.Provider(board.db, login))
     app = mcp.http_app(path="/mcp")
+    # Starlette builds trailing-slash redirects from the request's scheme and Host, which behind the proxy are
+    # not base_url (http://board.example/...).
+    app.router.redirect_slashes = False
     app.router.routes.append(Route("/health", health, methods=["GET"]))
     app.router.routes.append(Route("/api/tools/{name}", tool_endpoint, methods=["POST"]))
     app.router.routes.extend(admin.routes)
