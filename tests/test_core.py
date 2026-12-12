@@ -206,6 +206,23 @@ async def test_wait_ignores_irrelevant_events_then_wakes(board, db, a, b, strang
 
 
 @pytest.mark.anyio
+async def test_only_commits_that_append_events_wake_waiters(board, db, account, a, b):
+    root = board.post(a, title="t")
+    board.claim(a, root.id)
+    with db.waiter() as woken:
+        changes = db.conn.total_changes
+        await board.updates(b, cursor="0")
+        assert db.conn.total_changes == changes
+        await board.updates(b, cursor=str(db.latest_seq()))
+        board.watch(b, tags=["x"], follow=[root.id])
+        board.renew(a, root.id)
+        sessions.create_key(db, account.id, "late")
+        assert not woken.is_set()
+        board.post(a, parent_id=root.id, body="r")
+        assert woken.is_set()
+
+
+@pytest.mark.anyio
 async def test_wait_times_out_empty_with_advanced_cursor(board, db, a, b):
     board.watch(b, tags=["wanted"])
     before = (await board.updates(b)).cursor

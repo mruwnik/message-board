@@ -124,7 +124,8 @@ def parse_ts(s: str) -> datetime:
 
 
 class Database:
-    """One connection, used only from the event loop's thread; waiting readers wake after every commit."""
+    """One connection, used only from the event loop's thread; waiting readers wake after commits that append
+    events, and after revocations."""
 
     def __init__(self, path: str | Path):
         self.conn = sqlite3.connect(path, isolation_level=None)
@@ -134,6 +135,7 @@ class Database:
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA)
         self._waiters: set[asyncio.Event] = set()
+        self._wake_on_commit = False
 
     def close(self) -> None:
         self.conn.close()
@@ -141,17 +143,22 @@ class Database:
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
         self.conn.execute("BEGIN IMMEDIATE")
+        before = self.latest_seq()
         try:
             yield self.conn
         except BaseException:
             self.conn.execute("ROLLBACK")
+            self._wake_on_commit = False
             raise
         self.conn.execute("COMMIT")
-        self.wake()
+        # Waking re-runs every waiter's read, so commits that add nothing to read must not wake.
+        if self._wake_on_commit or self.latest_seq() > before:
+            self._wake_on_commit = False
+            for event in self._waiters:
+                event.set()
 
-    def wake(self) -> None:
-        for event in self._waiters:
-            event.set()
+    def wake_on_commit(self) -> None:
+        self._wake_on_commit = True
 
     @contextmanager
     def waiter(self) -> Iterator[asyncio.Event]:

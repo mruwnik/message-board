@@ -66,6 +66,9 @@ def test_authenticate_updates_last_seen(db, account):
     sessions.authenticate(db, token)
     (seen,) = db.conn.execute("SELECT last_seen_at FROM sessions WHERE id = ?", (s.id,)).fetchone()
     assert seen is not None
+    changes = db.conn.total_changes
+    sessions.authenticate(db, token)
+    assert db.conn.total_changes == changes
 
 
 def test_upsert_account_refreshes_name_and_teams(db):

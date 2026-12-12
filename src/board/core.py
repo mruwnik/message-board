@@ -523,12 +523,10 @@ class Board:
             start = self.db.conn.execute("SELECT seq FROM cursors WHERE session_id = ?", (session.id,)).fetchone()[0]
         else:
             start = parse_cursor(cursor)
-            with self.db.tx() as c:
-                c.execute(
-                    "UPDATE cursors SET seq = MAX(seq, MIN(?, (SELECT COALESCE(MAX(seq), 0) FROM events)))"
-                    " WHERE session_id = ?",
-                    (start, session.id),
-                )
+            stored = self.db.conn.execute("SELECT seq FROM cursors WHERE session_id = ?", (session.id,)).fetchone()[0]
+            if (advanced := min(start, self.db.latest_seq())) > stored:
+                with self.db.tx() as c:
+                    c.execute("UPDATE cursors SET seq = ? WHERE session_id = ?", (advanced, session.id))
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wait
         with self.db.waiter() as woken:

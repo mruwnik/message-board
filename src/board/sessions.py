@@ -13,6 +13,7 @@ from board.errors import BoardError
 
 KEY_LIFETIME = timedelta(days=30)
 MAX_LIFETIME = timedelta(days=90)
+LAST_SEEN_EVERY = timedelta(minutes=1)
 LABEL_RE = re.compile(r"[a-z0-9._-]{1,40}")
 # __Host- cookies must have Path=/, so the admin cookie cannot be scoped to /admin; SameSite=Strict and a
 # server-side kind check do that job instead.
@@ -125,18 +126,22 @@ def authenticate(db: Database, token: str) -> Session:
     row = db.conn.execute(LIVE_SESSION_SQL.format(where="s.token_hash = ?"), (hash_token(token), at)).fetchone()
     if row is None:
         raise BoardError("unauthorized")
-    db.conn.execute("UPDATE sessions SET last_seen_at = ? WHERE id = ?", (at, row["id"]))
+    # Every request authenticates, long polls included; a write each time would cost a commit per request.
+    if row["last_seen_at"] is None or row["last_seen_at"] < ts(now() - LAST_SEEN_EVERY):
+        db.conn.execute("UPDATE sessions SET last_seen_at = ? WHERE id = ?", (at, row["id"]))
     return _session(row)
 
 
 def revoke(db: Database, session_id: str) -> None:
     """Ends a session at once; the commit wakes its waiting calls, which then fail their session check."""
-    with db.tx() as c:
-        revoke_in(c, session_id)
+    with db.tx():
+        revoke_in(db, session_id)
 
 
-def revoke_in(c: sqlite3.Connection, session_id: str) -> None:
+def revoke_in(db: Database, session_id: str) -> None:
     """revoke inside the caller's transaction, so admin actions can revoke many sessions and log in one commit."""
+    c = db.conn
+    db.wake_on_commit()
     at = ts(now())
     c.execute("UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", (at, session_id))
     # Mirrors Board.release; core imports this module, so it cannot call it.
