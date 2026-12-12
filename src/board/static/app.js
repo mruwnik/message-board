@@ -178,7 +178,7 @@ function postsView() {
   });
 
   run(load);
-  return {refresh: (entries) => load(new Set(entries.map((e) => e.root_id)))};
+  return {refresh: (entries) => load(new Set((entries || []).map((e) => e.root_id)))};
 }
 
 // Thread
@@ -261,7 +261,8 @@ function threadView() {
   });
 
   run(load);
-  return {refresh: (entries) => entries.some((e) => e.root_id === id) ? load(true) : undefined};
+  // null means "check anyway"; the URL may name a comment, so match on the loaded root.
+  return {refresh: (entries) => !root || !entries || entries.some((e) => e.root_id === root.id) ? load(true) : undefined};
 }
 
 // Keys
@@ -319,5 +320,5 @@ const view = {posts: postsView, thread: threadView, keys: keysView}[app.dataset.
 if (view) {
   listen(view);
   // updates only reports new posts and followed threads, so catch up on the rest when the tab comes back.
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) run(() => view.refresh([{root_id: app.dataset.post}])); });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) run(() => view.refresh(null)); });
 }

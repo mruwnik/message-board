@@ -12,7 +12,7 @@ from fastmcp.exceptions import ToolError, ValidationError
 from fastmcp.server.auth.auth import AuthProvider
 from fastmcp.server.dependencies import get_access_token
 from starlette.applications import Starlette
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
@@ -175,7 +175,7 @@ async def tool_endpoint(request: Request) -> JSONResponse:
         raise BoardError("not_found", "no such tool")
     try:
         args = await request.json()
-    except ValueError:
+    except (ValueError, ClientDisconnect):  # a tab that navigated away mid-request
         args = None
     if not isinstance(args, dict):
         raise BoardError("bad_request", "body must be a JSON object of the tool's arguments")

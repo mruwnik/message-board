@@ -34,7 +34,7 @@ def web(db, account_id: str, label: str) -> dict[str, str]:
 async def site(tmp_path):
     async with running(tmp_path) as (app, http):
         db = app.state.board.db
-        alice = sessions.upsert_account(db, "per_a", "Alice", [])
+        alice = sessions.upsert_account(db, "per_a", "<b>Alice</b>", [])
         bob = sessions.upsert_account(db, "per_b", "Bob", [])
         origin = {"Origin": str(http.base_url)}
 
@@ -114,14 +114,15 @@ async def test_long_updates_returns_when_another_session_posts(site):
 @pytest.mark.anyio
 async def test_pages(site):
     http, alice = site["http"], site["alice"]
-    root = (await site["call"](alice, "post", title="<script>alert(1)</script>", body="<img src=x>")).json()
-    for path, headers in (("/", {}), ("/", alice), (f"/posts/{root['id']}", alice), ("/keys", alice)):
+    for path, headers in (("/", {}), ("/", alice), ("/posts/%22%3E%3Cscript%3E", alice), ("/keys", alice)):
         response = await http.get(path, headers=headers)
         assert response.status_code == 200, path
         csp = response.headers["content-security-policy"]
         assert "style-src 'self'" in csp and "unsafe-inline" not in csp
-        assert "<script>alert" not in response.text and "<img src=x>" not in response.text
+        assert "<b>Alice" not in response.text and '"><script>' not in response.text
         assert 'href="/app.css"' in response.text
+    assert "&lt;b&gt;Alice&lt;/b&gt;" in (await http.get("/", headers=alice)).text
+    assert 'data-post="&quot;&gt;&lt;script&gt;"' in (await http.get("/posts/%22%3E%3Cscript%3E", headers=alice)).text
     assert 'href="/login"' in (await http.get("/posts/whatever")).text
     css, js = await http.get("/app.css"), await http.get("/app.js")
     assert css.headers["content-type"].startswith("text/css")
