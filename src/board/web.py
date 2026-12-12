@@ -48,23 +48,20 @@ class Admin:
         self.base_url = config.base_url.rstrip("/")
         self.callback = f"{self.base_url}{CALLBACK_PATH}"
         self.state_file = Path(config.state_path)
-        self.known_client_id: str | None = config.client_id or None
         self.lock = asyncio.Lock()
         self.pending: dict[str, tuple[str, str, float]] = {}
 
     async def client_id(self, http: httpx.AsyncClient) -> str:
+        if self.config.client_id:
+            return self.config.client_id
         async with self.lock:
-            if self.known_client_id is None:
-                saved = self.load()
-                if saved and await self.is_registered(http, saved):
-                    self.known_client_id = saved
-                else:
-                    self.known_client_id = await self.register(http)
-            return self.known_client_id
+            saved = self.load()
+            if saved and await self.is_registered(http, saved):
+                return saved
+            return await self.register(http)
 
     def forget(self) -> None:
         if not self.config.client_id:
-            self.known_client_id = None
             self.state_file.unlink(missing_ok=True)
 
     def load(self) -> str | None:
@@ -77,8 +74,8 @@ class Admin:
         return saved.get("client_id")
 
     async def is_registered(self, http: httpx.AsyncClient, client_id: str) -> bool:
-        # admin forgets registrations no login used within an hour, and then shows the browser an error page
-        # instead of redirecting back, so ask before sending anyone there. The deliberately unregistered
+        # admin forgets registrations (unused for an hour, or idle for 30 days) and then shows the browser an
+        # error page instead of redirecting back, so every login asks first. The deliberately unregistered
         # redirect_uri means admin starts no login for this probe; it reports an unknown client first.
         response = await http.get(
             f"{self.url}/authorize",
@@ -96,7 +93,7 @@ class Admin:
             json={
                 "client_name": "message-board",
                 "redirect_uris": [self.callback],
-                "grant_types": ["authorization_code"],
+                "grant_types": ["authorization_code", "refresh_token"],
                 "response_types": ["code"],
                 "token_endpoint_auth_method": "none",
             },
@@ -349,8 +346,8 @@ def routes(config: "Config") -> list[Route]:
         label, days = (body.get("label"), body.get("days", 30)) if isinstance(body, dict) else (None, None)
         if not isinstance(label, str) or label.startswith("web-"):
             return error("bad_request", "label must be a string not starting with web-")
-        if type(days) is not int:
-            return error("bad_request", "days must be a whole number")
+        if type(days) is not int or not 0 < days <= sessions.MAX_LIFETIME.days:
+            return error("bad_request", f"days must be a whole number from 1 to {sessions.MAX_LIFETIME.days}")
         db = request.app.state.board.db
         try:
             key, token = sessions.create_key(db, session.account_id, label, timedelta(days=days))

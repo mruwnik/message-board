@@ -22,11 +22,11 @@ STUB = Path(__file__).parent / "stub_admin.py"
 
 
 @contextmanager
-def stub_admin(tmp: Path, **env: str):
+def stub_admin(tmp: Path, port: int | None = None, **env: str):
     tmp.mkdir(exist_ok=True)
     calls = tmp / "calls"
     calls.touch()
-    port = free_port()
+    port = port or free_port()
     url = f"http://localhost:{port}"
     env = {**os.environ, **env, "STUB_CALLS_FILE": str(calls), "FASTMCP_HOME": str(tmp / "fastmcp")}
     proc = subprocess.Popen([sys.executable, str(STUB), str(port)], env=env)
@@ -190,6 +190,19 @@ async def test_registers_once_and_again_when_admin_forgets(config):
 
 
 @pytest.mark.anyio
+async def test_registers_again_when_admin_forgets_while_running(config, tmp_path):
+    state, admin_port = Path(config.state_path), free_port()
+    config = replace(config, admin_url=f"http://localhost:{admin_port}")
+    async with running(config) as (app, http):
+        with stub_admin(tmp_path / "first", admin_port):
+            await log_in(http)
+        first = json.loads(state.read_text())["client_id"]
+        with stub_admin(tmp_path / "second", admin_port):
+            assert sessions.WEB_COOKIE in set_cookies(await log_in(http))
+        assert json.loads(state.read_text())["client_id"] != first
+
+
+@pytest.mark.anyio
 async def test_configured_client_id_skips_registration(config):
     port = free_port()
     async with running(config, port) as (app, http):
@@ -229,7 +242,8 @@ async def test_keys(config):
             assert (await http.post("/api/keys", json={"label": "k3"}, headers={**cookie, **bad})).status_code == 403
             revoke = await http.post(f"/api/keys/{key['id']}/revoke", headers={**cookie, **bad})
             assert revoke.status_code == 403
-        assert (await http.post("/api/keys", json={"label": "Bad Label"}, headers={**cookie, **origin})).status_code == 400
+        for bad_body in ({"label": "Bad Label"}, {"label": "big", "days": 10**12}, {"label": "web-9"}):
+            assert (await http.post("/api/keys", json=bad_body, headers={**cookie, **origin})).status_code == 400
 
         db = app.state.board.db
         other = sessions.upsert_account(db, "per_other", "Other", ["agents"])
