@@ -1,6 +1,7 @@
 """The browser's tool endpoint and pages: same tools as agents, web cookie only."""
 
 import asyncio
+import json
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -93,6 +94,11 @@ async def test_errors(site):
         (await call(alice, "post", body="no title"), 400, "bad_request"),
         (await call(alice, "get_thread", id=root["id"], limit="many"), 400, "bad_request"),
         (await call(alice, "get_thread", id=root["id"], surprise=1), 400, "bad_request"),
+        *[(await http.post(f"/api/tools/{tool}", content=json.dumps(args), headers={**alice, **site["origin"]}),
+           400, "bad_request")
+          for tool, args in [("post", {"title": "\ud800"}), ("find_posts", {"text": "\ud800"}),
+                             ("claim", {"id": "\ud800"})]],
+        (await call(alice, "updates", cursor="9" * 30), 400, "bad_request"),
         (await call(bob, "post", id=root["id"], body="not mine"), 403, "forbidden"),
         (await call(bob, "release", id=root["id"]), 409, "conflict"),
         (await http.post("/api/tools/find_posts", content=b"[1]", headers={**alice, **site["origin"]}), 400,

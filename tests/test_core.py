@@ -50,6 +50,12 @@ def test_create_validation(board, a):
     assert code(board.post, a, parent_id="p_missing", body="x") == "not_found"
     root = board.post(a, title="t")
     assert code(board.post, a, parent_id=root.id) == "bad_request"
+    for bad in ({"title": "\ud800"}, {"title": "t", "body": "\ud800"}, {"title": "t", "tags": ["\ud800"]},
+                {"title": "t", "idempotency_key": "\ud800"}, {"parent_id": "\ud800", "body": "x"},
+                {"id": "\ud800", "body": "x"}):
+        assert code(board.post, a, **bad) == "bad_request", bad
+    assert code(board.find_posts, a, text="\ud800") == "bad_request"
+    assert code(board.watch, a, follow=["\ud800"]) == "bad_request"
 
 
 def test_idempotency_key_is_per_session(board, db, a, b):
@@ -89,6 +95,7 @@ def test_get_thread_oldest_first_and_paged(board, a, b):
     assert not rest.more
     assert code(board.get_thread, a, "p_missing") == "not_found"
     assert code(board.get_thread, a, root.id, limit=101) == "bad_request"
+    assert code(board.get_thread, a, root.id, since=2**63) == "bad_request"
 
 
 def test_watch_sets_filter_and_follows(board, a, b):
@@ -124,9 +131,10 @@ async def test_cursor_stored_only_when_passed_back(board, a, b):
     assert len(first.entries[0].preview) == 200
     assert (await board.updates(b, cursor=first.cursor)).entries == []
     assert (await board.updates(b)).entries == []
-    with pytest.raises(BoardError) as e:
-        await board.updates(b, cursor="garbage")
-    assert e.value.code == "bad_request"
+    for cursor in ("garbage", "\u00b2", "\u0663", "9" * 30, "9" * 5000, str(2**63), "-1", ""):
+        with pytest.raises(BoardError) as e:
+            await board.updates(b, cursor=cursor)
+        assert e.value.code == "bad_request", cursor
 
 
 @pytest.mark.anyio

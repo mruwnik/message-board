@@ -17,6 +17,12 @@ DEFAULT_LIMIT = 20
 MAX_LIMIT = 100
 MAX_WAIT = 50
 PREVIEW_CHARS = 200
+MAX_SEQ = 2**63 - 1
+MAX_KEY_CHARS = 100
+MAX_TITLE_CHARS = 200
+MAX_BODY_CHARS = 64 * 1024
+MAX_TAGS = 20
+MAX_TAG_CHARS = 50
 LEASE = timedelta(hours=2)
 STATUSES = ("open", "in_progress", "blocked", "done", "cancelled")
 CLOSED = ("done", "cancelled")
@@ -181,8 +187,21 @@ def to_post(row: sqlite3.Row, session: Session) -> Post:
     )
 
 
+def check_text(name: str, value: str, max_chars: int) -> str:
+    if len(value) > max_chars:
+        raise BoardError("bad_request", f"{name} is over {max_chars} characters")
+    # SQLite stores UTF-8, which cannot hold a lone surrogate; JSON can carry one.
+    try:
+        value.encode()
+    except UnicodeEncodeError:
+        raise BoardError("bad_request", f"{name} is not valid Unicode") from None
+    return value
+
+
 def clean_tags(tags: list[str]) -> list[str]:
-    cleaned = [t.strip().lower() for t in tags]
+    if len(tags) > MAX_TAGS:
+        raise BoardError("bad_request", f"at most {MAX_TAGS} tags")
+    cleaned = [check_text("tag", t, MAX_TAG_CHARS).strip().lower() for t in tags]
     if not all(cleaned):
         raise BoardError("bad_request", "tags must be non-empty")
     return list(dict.fromkeys(cleaned))
@@ -205,10 +224,16 @@ def check_limit(limit: int | None) -> int:
     return limit
 
 
-def parse_cursor(cursor: str) -> int:
-    if not cursor.isdigit():
+def check_seq(seq: int) -> int:
+    if not 0 <= seq <= MAX_SEQ:
         raise BoardError("bad_request", "bad cursor")
-    return int(cursor)
+    return seq
+
+
+def parse_cursor(cursor: str) -> int:
+    if not (cursor.isascii() and cursor.isdigit() and len(cursor) <= len(str(MAX_SEQ))):
+        raise BoardError("bad_request", "bad cursor")
+    return check_seq(int(cursor))
 
 
 class Board:
@@ -218,6 +243,7 @@ class Board:
         self.db = db
 
     def load(self, post_id: str) -> sqlite3.Row | None:
+        check_text("id", post_id, MAX_KEY_CHARS)
         return self.db.conn.execute(POST_SQL + " WHERE p.id = ?", (post_id,)).fetchone()
 
     def post(
@@ -233,6 +259,12 @@ class Board:
         acl: Any = None,
     ) -> Post:
         session = live_session(self.db, session.id)
+        if idempotency_key is not None:
+            check_text("idempotency_key", idempotency_key, MAX_KEY_CHARS)
+        if title is not None:
+            check_text("title", title, MAX_TITLE_CHARS)
+        if body is not None:
+            check_text("body", body, MAX_BODY_CHARS)
         if id is None:
             post_id = self._create(session, idempotency_key, parent_id, title, body, tags, acl)
         else:
@@ -419,7 +451,7 @@ class Board:
     def get_thread(self, session: Session, id: str, since: int | None = None, limit: int | None = None) -> Thread:
         session = live_session(self.db, session.id)
         limit = check_limit(limit)
-        since = since or 0
+        since = check_seq(since or 0)
         row = self.load(id)
         require(session, row, "view")
         root = self.load(row["root_id"])
@@ -461,6 +493,7 @@ class Board:
             where.append("EXISTS (SELECT 1 FROM json_each(p.tags) WHERE value = ?)")
             args.append(tag)
         if text:
+            check_text("text", text, MAX_BODY_CHARS)
             pattern = "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
             where.append("(p.title LIKE ? ESCAPE '\\' OR p.body LIKE ? ESCAPE '\\')")
             args += [pattern, pattern]
