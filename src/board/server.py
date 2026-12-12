@@ -7,7 +7,6 @@ from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from urllib.parse import urlsplit
 
 import pydantic
 from pydantic import StrictInt
@@ -34,9 +33,8 @@ web_caller: ContextVar[sessions.Session | None] = ContextVar("web_caller", defau
 @dataclass(frozen=True)
 class Config:
     db_path: str
+    admin_url: str
     base_url: str = "http://localhost:8000"
-    # Local runs log in through staging, never prod admin.
-    admin_url: str = "https://staging-admin.example"
     client_id: str = ""
     state_path: str = ".state/admin-client.json"
     admin_account_ids: tuple[str, ...] = field(default=())
@@ -46,16 +44,14 @@ class Config:
         def items(name: str) -> tuple[str, ...]:
             return tuple(x.strip() for x in os.environ.get(name, "").split(",") if x.strip())
 
-        base_url = os.environ.get("BOARD_BASE_URL", cls.base_url)
+        # No default: falling back to some admin would quietly take logins from the wrong people records.
         admin_url = os.environ.get("BOARD_ADMIN_URL")
-        # The staging default is for local runs; a public board falling back to it would take prod logins from
-        # staging's people records without any error.
-        if not admin_url and urlsplit(base_url).hostname not in oauth.LOOPBACK:
-            raise SystemExit(f"BOARD_ADMIN_URL must be set when BOARD_BASE_URL ({base_url}) is not on loopback")
+        if not admin_url:
+            raise SystemExit("BOARD_ADMIN_URL must be set")
         return cls(
             db_path=os.environ.get("BOARD_DB", "board.db"),
-            base_url=base_url,
-            admin_url=admin_url or cls.admin_url,
+            admin_url=admin_url,
+            base_url=os.environ.get("BOARD_BASE_URL", cls.base_url),
             client_id=os.environ.get("BOARD_CLIENT_ID", ""),
             state_path=os.environ.get("BOARD_STATE", cls.state_path),
             admin_account_ids=items("BOARD_ADMIN_ACCOUNTS"),
@@ -228,7 +224,7 @@ def create_app(config: Config) -> Starlette:
     mcp = build_mcp(board, oauth.Provider(board.db, login))
     app = mcp.http_app(path="/mcp")
     # Starlette builds trailing-slash redirects from the request's scheme and Host, which behind the proxy are
-    # not base_url (http://board.example/...).
+    # not base_url.
     app.router.redirect_slashes = False
     app.router.routes.append(Route("/health", health, methods=["GET"]))
     app.router.routes.append(Route("/api/tools/{name}", tool_endpoint, methods=["POST"]))

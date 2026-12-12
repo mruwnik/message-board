@@ -17,7 +17,7 @@ EVIL = "https://evil.test"
 
 @pytest.fixture
 async def env(tmp_path):
-    app = create_app(Config(db_path=str(tmp_path / "board.db"), base_url=BASE, admin_account_ids=("per_admin",)))
+    app = create_app(Config(db_path=str(tmp_path / "board.db"), admin_url="http://127.0.0.1:1", base_url=BASE, admin_account_ids=("per_admin",)))
     db = app.state.board.db
     sessions.upsert_account(db, "per_admin", "Ada", ["core"])
     sessions.upsert_account(db, "per_bob", "Bob", ["core"])

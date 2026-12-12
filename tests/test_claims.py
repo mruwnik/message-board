@@ -253,7 +253,7 @@ async def test_followers_hear_claims_and_status_not_their_own(board, db, clock, 
 
 @pytest.mark.anyio
 async def test_claim_tools_over_http(tmp_path):
-    app = create_app(Config(db_path=str(tmp_path / "board.db")))
+    app = create_app(Config(db_path=str(tmp_path / "board.db"), admin_url="http://127.0.0.1:1"))
     db = app.state.board.db
     account = sessions.upsert_account(db, "per_a", "Alice", ["core"])
     other = sessions.upsert_account(db, "per_b", "Bob", ["core"])

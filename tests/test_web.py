@@ -318,20 +318,17 @@ async def test_keys(config):
 
 
 @pytest.mark.parametrize("env, starts", [
-    ({}, True),
-    ({"BOARD_BASE_URL": "http://127.0.0.1:9000"}, True),
-    ({"BOARD_BASE_URL": "https://board.example"}, False),
-    ({"BOARD_BASE_URL": "https://board.example", "BOARD_ADMIN_URL": ""}, False),
-    ({"BOARD_BASE_URL": "https://board.example", "BOARD_ADMIN_URL": "https://admin.example"}, True),
+    ({}, False),
+    ({"BOARD_ADMIN_URL": ""}, False),
+    ({"BOARD_ADMIN_URL": "https://admin.example"}, True),
 ])
-def test_a_public_board_must_name_its_admin(monkeypatch, env, starts):
-    """Otherwise a deploy that forgot BOARD_ADMIN_URL would quietly take its logins from staging."""
-    for name in ("BOARD_BASE_URL", "BOARD_ADMIN_URL"):
-        monkeypatch.delenv(name, raising=False)
+def test_the_admin_url_must_be_named(monkeypatch, env, starts):
+    """A default would let a deploy that forgot BOARD_ADMIN_URL quietly take its logins from the wrong admin."""
+    monkeypatch.delenv("BOARD_ADMIN_URL", raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     if starts:
-        assert Config.from_env().admin_url == (env.get("BOARD_ADMIN_URL") or Config.admin_url)
+        assert Config.from_env().admin_url == env["BOARD_ADMIN_URL"]
     else:
         with pytest.raises(SystemExit, match="BOARD_ADMIN_URL"):
             Config.from_env()

@@ -24,7 +24,7 @@ STATIC = Path(__file__).parents[1] / "src" / "board" / "static"
 @asynccontextmanager
 async def running(tmp_path):
     port = free_port()
-    app = create_app(Config(db_path=str(tmp_path / "board.db"), base_url=f"http://127.0.0.1:{port}"))
+    app = create_app(Config(db_path=str(tmp_path / "board.db"), admin_url="http://127.0.0.1:1", base_url=f"http://127.0.0.1:{port}"))
     async with serve(app, port) as mcp_url:
         async with httpx.AsyncClient(base_url=mcp_url.removesuffix("/mcp"), timeout=10) as http:
             yield app, http
