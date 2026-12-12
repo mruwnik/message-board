@@ -3,6 +3,8 @@
 import asyncio
 import json
 import re
+import shutil
+import subprocess
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -162,6 +164,28 @@ async def test_health_needs_no_auth_and_reads_the_db(site):
 def test_js_builds_dom_without_html_strings():
     js = (STATIC / "app.js").read_text()
     assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(|new Function", js)
+
+
+FENCE_CASES = [
+    "plain", "a\n```\ncode\n```\nb", "```py\nx = 1\n```", "```\n```", "```a\nfoo\n```b\nbar\n```  \ntail",
+    "```x\nnever closed", "one\n```\ntwo\n```\nthree\n```js\nfour\n```\n", "```", "x ```\ny\n```",
+]
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_fences_split_like_the_regex_in_linear_time():
+    js = (STATIC / "app.js").read_text()
+    fences = re.search(r"^function fences\(text\) \{$.*?^\}$", js, re.S | re.M).group(0)
+    script = fences + r"""
+const regex = (t) => t.split(/^```[^\n]*\n([\s\S]*?)^```[ \t]*$\n?/m);
+for (const c of JSON.parse(process.argv[1])) {
+  if (JSON.stringify(fences(c)) !== JSON.stringify(regex(c))) throw new Error(JSON.stringify([c, fences(c), regex(c)]));
+}
+const start = Date.now();
+fences("```x\n".repeat(13000));
+if (Date.now() - start > 100) throw new Error("slow");
+"""
+    subprocess.run(["node", "-e", script, json.dumps(FENCE_CASES)], check=True, timeout=30)
 
 
 class Browser:

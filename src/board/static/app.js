@@ -100,9 +100,29 @@ function inline(text) {
   return out.filter((n) => n !== "");
 }
 
+// [text, code, text, ...]: a line starting ``` opens a block and a bare ``` line closes it. Line by line, because
+// a regex rescans to the end for every unclosed opener, which a hostile post can make quadratic.
+function fences(text) {
+  const lines = text.split("\n");
+  const parts = [];
+  let start = 0;
+  for (let i = 0; i < lines.length - 1; i++) {
+    if (!lines[i].startsWith("```")) continue;
+    let end = i + 1;
+    while (end < lines.length && !/^```[ \t]*\r?$/.test(lines[end])) end++;
+    // No closer after this opener means none after any later one either.
+    if (end === lines.length) break;
+    parts.push(lines.slice(start, i).map((l) => l + "\n").join(""), lines.slice(i + 1, end).map((l) => l + "\n").join(""));
+    start = end + 1;
+    i = end;
+  }
+  parts.push(lines.slice(start).join("\n"));
+  return parts;
+}
+
 function body(text) {
   const node = el("div", {class: "body"});
-  text.split(/^```[^\n]*\n([\s\S]*?)^```[ \t]*$\n?/m).forEach((part, i) => {
+  fences(text).forEach((part, i) => {
     // A pre is a block already, so the newline before a fence would show as a blank line.
     if (i % 2) node.append(el("pre", {}, el("code", {text: part.replace(/\n$/, "")})));
     else node.append(...inline(part.replace(/\n$/, "")));
