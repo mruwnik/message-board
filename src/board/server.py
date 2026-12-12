@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 from collections.abc import AsyncIterator, Iterator
@@ -22,6 +23,8 @@ from board.db import Database
 from board.errors import BoardError
 
 SWEEP_SECONDS = 60
+# Room for the largest legal post even if every character arrives JSON-escaped.
+MAX_REQUEST_BYTES = 1024 * 1024
 log = logging.getLogger(__name__)
 # Set only by tool_endpoint, for the duration of one browser call, so the browser runs the very same tools.
 web_caller: ContextVar[sessions.Session | None] = ContextVar("web_caller", default=None)
@@ -171,6 +174,18 @@ def build_mcp(board: Board, auth: AuthProvider) -> FastMCP:
     return mcp
 
 
+async def read_capped(request: Request) -> bytes:
+    too_large = BoardError("bad_request", f"request body is over {MAX_REQUEST_BYTES} bytes")
+    if int(request.headers.get("content-length") or 0) > MAX_REQUEST_BYTES:
+        raise too_large
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > MAX_REQUEST_BYTES:
+            raise too_large
+    return bytes(body)
+
+
 @admin.endpoint(write=True)
 async def tool_endpoint(request: Request) -> JSONResponse:
     session = web.web_session(request)
@@ -178,7 +193,7 @@ async def tool_endpoint(request: Request) -> JSONResponse:
     if tool is None:
         raise BoardError("not_found", "no such tool")
     try:
-        args = await request.json()
+        args = json.loads(await read_capped(request))
     except (ValueError, ClientDisconnect):  # a tab that navigated away mid-request
         args = None
     if not isinstance(args, dict):

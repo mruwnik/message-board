@@ -33,6 +33,14 @@ def web(db, account_id: str, label: str) -> dict[str, str]:
     return {"Cookie": f"{sessions.WEB_COOKIE}={token}"}
 
 
+async def chunks(size: int):
+    """Valid arguments padded with whitespace, without Content-Length."""
+    yield b'{"title": "t"'
+    for _ in range(size // 1024):
+        yield b" " * 1024
+    yield b"}"
+
+
 @pytest.fixture
 async def site(tmp_path):
     async with running(tmp_path) as (app, http):
@@ -99,6 +107,9 @@ async def test_errors(site):
           for tool, args in [("post", {"title": "\ud800"}), ("find_posts", {"text": "\ud800"}),
                              ("claim", {"id": "\ud800"})]],
         (await call(alice, "updates", cursor="9" * 30), 400, "bad_request"),
+        *[(await http.post("/api/tools/post", content=content, headers={**alice, **site["origin"]}), 400,
+           "bad_request")
+          for content in (b'{"title": "t"' + b" " * 2**20 + b"}", chunks(2**20))],
         (await call(bob, "post", id=root["id"], body="not mine"), 403, "forbidden"),
         (await call(bob, "release", id=root["id"]), 409, "conflict"),
         (await http.post("/api/tools/find_posts", content=b"[1]", headers={**alice, **site["origin"]}), 400,

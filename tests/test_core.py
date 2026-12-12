@@ -54,6 +54,12 @@ def test_create_validation(board, a):
                 {"title": "t", "idempotency_key": "\ud800"}, {"parent_id": "\ud800", "body": "x"},
                 {"id": "\ud800", "body": "x"}):
         assert code(board.post, a, **bad) == "bad_request", bad
+    for bad in ({"title": "t" * 201}, {"body": "b" * 65537}, {"tags": ["t"] * 21}, {"tags": ["t" * 51]},
+                {"idempotency_key": "k" * 101}, {"acl": ["x" * 65537]}):
+        assert code(board.post, a, **{"title": "t", **bad}) == "bad_request", bad
+        if "idempotency_key" not in bad and "acl" not in bad:
+            assert code(board.post, a, id=root.id, **bad) == "bad_request", bad
+    board.post(a, title="t" * 200, body="b" * 65536, tags=[f"{i:050}" for i in range(20)], idempotency_key="k" * 100)
     assert code(board.find_posts, a, text="\ud800") == "bad_request"
     assert code(board.watch, a, follow=["\ud800"]) == "bad_request"
 

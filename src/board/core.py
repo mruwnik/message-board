@@ -132,7 +132,7 @@ POST_SQL = """
 """
 
 RELEVANT_SQL = """
-    SELECT e.seq, e.kind, e.post_id, e.root_id, p.body, p.author_id, p.author_name, p.author_label,
+    SELECT e.seq, e.kind, e.post_id, e.root_id, substr(p.body, 1, :preview) AS preview, p.author_id, p.author_name, p.author_label,
            p.deleted_at, r.title, r.status
     FROM events e JOIN posts p ON p.id = e.post_id JOIN posts r ON r.id = e.root_id
     WHERE e.seq > :start AND e.seq <= :latest
@@ -265,6 +265,8 @@ class Board:
             check_text("title", title, MAX_TITLE_CHARS)
         if body is not None:
             check_text("body", body, MAX_BODY_CHARS)
+        if acl is not None:
+            check_text("acl", json.dumps(acl), MAX_BODY_CHARS)
         if id is None:
             post_id = self._create(session, idempotency_key, parent_id, title, body, tags, acl)
         else:
@@ -579,7 +581,8 @@ class Board:
     def _read(self, session_id: str, start: int, limit: int, include_own: bool) -> Updates:
         session = live_session(self.db, session_id)
         latest = self.db.latest_seq()
-        rows = self.db.conn.execute(RELEVANT_SQL, {"start": start, "latest": latest, "sid": session.id, "own": include_own})
+        rows = self.db.conn.execute(RELEVANT_SQL, {"start": start, "latest": latest, "sid": session.id, "own": include_own,
+                                                     "preview": PREVIEW_CHARS})
         entries: dict[str, Entry] = {}
         cursor, more = latest, False
         for r in rows:
@@ -597,7 +600,7 @@ class Board:
                     status=r["status"],
                     author_name=r["author_name"],
                     author_label=r["author_label"],
-                    preview=r["body"][:PREVIEW_CHARS],
+                    preview=r["preview"],
                     last_seq=r["seq"],
                 )
             if r["kind"] not in entry.kinds:
