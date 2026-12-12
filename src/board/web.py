@@ -418,10 +418,8 @@ def routes(admin: Admin) -> list[Route]:
         )
         if account.disabled:
             return refusal("This account is disabled.", 403)
-        (n,) = db.conn.execute(
-            "SELECT COUNT(*) FROM sessions WHERE account_id = ? AND kind = 'web'", (account.id,)
-        ).fetchone()
-        _, token = sessions.create_session(db, account.id, f"web-{n + 1}", "web", WEB_LIFETIME)
+        # Random, so two logins at once cannot pick the same label.
+        _, token = sessions.create_session(db, account.id, f"web-{secrets.token_hex(4)}", "web", WEB_LIFETIME)
         done = RedirectResponse(next_path, 303)
         done.delete_cookie(LOGIN_COOKIE, path="/", secure=True, httponly=True, samesite="lax")
         done.set_cookie(

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -118,7 +119,7 @@ async def test_login(config, admin):
             "per_stub123", "Stub Person", ["core", "agents"]
         )
         session = sessions.authenticate(db, set_cookies(done)[sessions.WEB_COOKIE])
-        assert (session.kind, session.label) == ("web", "web-1")
+        assert session.kind == "web" and re.fullmatch(r"web-[0-9a-f]{8}", session.label)
         dump = "\n".join(db.conn.iterdump())
         assert "test_access_token_" not in dump and "test_refresh_token_" not in dump
 
@@ -127,7 +128,7 @@ async def test_login(config, admin):
         assert "default-src 'none'" in home.headers["content-security-policy"]
 
         second = await log_in(http)
-        assert sessions.authenticate(db, set_cookies(second)[sessions.WEB_COOKIE]).label == "web-2"
+        assert sessions.authenticate(db, set_cookies(second)[sessions.WEB_COOKIE]).label not in ("web-2", session.label)
 
         logout = await http.post("/logout", headers={**web_cookie(done), "Origin": str(http.base_url)})
         assert logout.status_code in (302, 303)
