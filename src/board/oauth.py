@@ -34,7 +34,7 @@ from board import sessions
 from board.admin import check_origin
 from board.db import Database, now, ts
 from board.errors import BoardError
-from board.web import CSP, Admin, page, refusal, start_login, web_session
+from board.web import CSP, MAX_PENDING, Admin, page, refusal, start_login, web_session
 
 CONSENT_PATH = "/oauth/consent"
 STALE = "This authorization request has expired or was started in another browser. Start again from your MCP client."
@@ -42,6 +42,7 @@ REQUEST_TTL = 600
 CODE_TTL = 120
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 MAX_CLIENT_NAME = 100
+MAX_CLIENT_BYTES = 4096
 # Ties an authorization request to the browser that opened /authorize, so a consent link sent to someone else
 # (login CSRF) is refused.
 BROWSER_COOKIE = "__Host-board_oauth"
@@ -111,6 +112,8 @@ class Provider(OAuthProvider):
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         if len(client_info.client_name or "") > MAX_CLIENT_NAME:
             raise RegistrationError("invalid_client_metadata", f"client_name is over {MAX_CLIENT_NAME} characters")
+        if len(client_info.model_dump_json()) > MAX_CLIENT_BYTES:
+            raise RegistrationError("invalid_client_metadata", f"client metadata is over {MAX_CLIENT_BYTES} bytes")
         for uri in client_info.redirect_uris or []:
             if not allowed_redirect(str(uri)):
                 raise RegistrationError("invalid_redirect_uri", "redirect URIs must be https or http on loopback")
@@ -129,6 +132,8 @@ class Provider(OAuthProvider):
             raise AuthorizeError("invalid_target", f"this server issues tokens only for {self._resource_url}")
         at = time.monotonic()
         self.pending = {k: v for k, v in self.pending.items() if v.expires > at}
+        while len(self.pending) >= MAX_PENDING:
+            del self.pending[next(iter(self.pending))]
         req = secrets.token_urlsafe(32)
         self.pending[req] = Pending(client, params, sessions.hash_token(browser.get()), at + REQUEST_TTL)
         return f"{self.admin.base_url}{CONSENT_PATH}?{urlencode({'req': req})}"

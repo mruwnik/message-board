@@ -11,7 +11,7 @@ from fastmcp import Client
 from fastmcp.client.auth import OAuth
 from mcp.shared.auth import AuthorizationCodeResult
 
-from board import sessions
+from board import oauth, sessions
 from board.server import create_app
 from board.web import challenge
 from test_acceptance import free_port, serve
@@ -20,9 +20,9 @@ from test_web import admin, as_header, config, log_in, running, set_cookies, stu
 REDIRECT = "http://localhost:9999/callback"
 
 
-async def register(http, name="Claude Code", redirect=REDIRECT) -> httpx.Response:
+async def register(http, name="Claude Code", redirect: str | list[str] = REDIRECT) -> httpx.Response:
     return await http.post("/register", json={
-        "client_name": name, "redirect_uris": [redirect], "token_endpoint_auth_method": "none",
+        "client_name": name, "redirect_uris": redirect if isinstance(redirect, list) else [redirect], "token_endpoint_auth_method": "none",
         "grant_types": ["authorization_code"], "response_types": ["code"],
     })
 
@@ -233,6 +233,27 @@ async def test_consent_is_bound_to_the_browser_that_started_it(config):
             "/oauth/consent", data=form(page), headers={**as_header(victim), "Origin": str(http.base_url)}
         )
         assert posted.status_code == 403 and "location" not in posted.headers
+
+
+@pytest.mark.anyio
+async def test_requests_awaiting_consent_are_capped(config, monkeypatch):
+    monkeypatch.setattr(oauth, "MAX_PENDING", 2)
+    async with running(config) as (app, http):
+        client = (await register(http)).json()
+        jar = {}
+        oldest = (await start(http, client, secrets.token_urlsafe(48), jar)).headers["location"]
+        for _ in range(2):
+            newest = (await start(http, client, secrets.token_urlsafe(48), jar)).headers["location"]
+        assert (await to_consent(http, oldest, jar)).status_code == 403
+        assert (await to_consent(http, newest, jar)).status_code == 200
+
+
+@pytest.mark.anyio
+async def test_client_metadata_is_bounded(config):
+    async with running(config) as (app, http):
+        many = [f"http://localhost:9999/callback/{i:04}" for i in range(200)]
+        assert (await register(http, redirect=many)).status_code == 400
+        assert (await register(http, redirect=many[:10])).status_code == 201
 
 
 @pytest.mark.anyio

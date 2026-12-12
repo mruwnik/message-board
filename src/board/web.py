@@ -34,6 +34,9 @@ if TYPE_CHECKING:
 CALLBACK_PATH = "/auth/callback"
 LOGIN_COOKIE = "__Host-board_login"
 LOGIN_TTL = 600
+# /login is unauthenticated: without these, every hit would probe admin and hold memory for LOGIN_TTL.
+REGISTERED_TTL = 600
+MAX_PENDING = 1000
 WEB_LIFETIME = timedelta(days=7)
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self';"
@@ -57,17 +60,28 @@ class Admin:
         self.state_file = Path(config.state_path)
         self.lock = asyncio.Lock()
         self.pending: dict[str, tuple[str, str, str, float]] = {}
+        self.checked: tuple[str, float] | None = None
+
+    def known(self) -> str | None:
+        if self.checked and self.checked[1] > time.monotonic():
+            return self.checked[0]
+        return None
 
     async def client_id(self, http: httpx.AsyncClient) -> str:
         if self.config.client_id:
             return self.config.client_id
+        if known := self.known():
+            return known
         async with self.lock:
+            if known := self.known():
+                return known
             saved = self.load()
-            if saved and await self.is_registered(http, saved):
-                return saved
-            return await self.register(http)
+            client_id = saved if saved and await self.is_registered(http, saved) else await self.register(http)
+            self.checked = (client_id, time.monotonic() + REGISTERED_TTL)
+            return client_id
 
     def forget(self) -> None:
+        self.checked = None
         if not self.config.client_id:
             self.state_file.unlink(missing_ok=True)
 
@@ -82,8 +96,8 @@ class Admin:
 
     async def is_registered(self, http: httpx.AsyncClient, client_id: str) -> bool:
         # admin forgets registrations (unused for an hour, or idle for 30 days) and then shows the browser an
-        # error page instead of redirecting back, so every login asks first. The deliberately unregistered
-        # redirect_uri means admin starts no login for this probe; it reports an unknown client first.
+        # error page instead of redirecting back, so a login asks first unless one asked lately. The deliberately
+        # unregistered redirect_uri means admin starts no login for this probe; it reports an unknown client first.
         response = await http.get(
             f"{self.url}/authorize",
             params={
@@ -118,6 +132,8 @@ class Admin:
     def begin(self, client_id: str, next_path: str) -> tuple[str, str]:
         at = time.monotonic()
         self.pending = {k: v for k, v in self.pending.items() if v[3] > at}
+        while len(self.pending) >= MAX_PENDING:
+            del self.pending[next(iter(self.pending))]
         state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(48)
         self.pending[state] = (verifier, client_id, next_path, at + LOGIN_TTL)
         query = urlencode({

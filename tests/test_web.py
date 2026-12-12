@@ -15,7 +15,7 @@ import httpx
 import pytest
 from fastmcp import Client
 
-from board import sessions
+from board import sessions, web
 from board.server import Config, create_app
 from test_acceptance import free_port, serve
 
@@ -206,7 +206,39 @@ async def test_registers_once_and_again_when_admin_forgets(config):
 
 
 @pytest.mark.anyio
-async def test_registers_again_when_admin_forgets_while_running(config, tmp_path):
+async def test_registration_check_is_cached(config, monkeypatch):
+    probes = []
+    is_registered = web.Admin.is_registered
+
+    async def counted(self, http, client_id):
+        probes.append(client_id)
+        return await is_registered(self, http, client_id)
+
+    monkeypatch.setattr(web.Admin, "is_registered", counted)
+    port = free_port()
+    async with running(config, port) as (app, http):
+        await log_in(http)
+    async with running(config, port) as (app, http):
+        for _ in range(3):
+            assert sessions.WEB_COOKIE in set_cookies(await log_in(http))
+    assert len(probes) == 1
+
+
+@pytest.mark.anyio
+async def test_logins_in_flight_are_capped(config, monkeypatch):
+    monkeypatch.setattr(web, "MAX_PENDING", 2)
+    async with running(config) as (app, http):
+        oldest, jar = await start_login(http)
+        for _ in range(2):
+            await start_login(http)
+        assert (await http.get(oldest, headers=jar)).status_code == 400
+        assert sessions.WEB_COOKIE in set_cookies(await log_in(http))
+
+
+@pytest.mark.anyio
+async def test_registers_again_when_admin_forgets_while_running(config, tmp_path, monkeypatch):
+    # admin forgetting a client is only seen by the probe, which is cached.
+    monkeypatch.setattr(web, "REGISTERED_TTL", 0)
     state, admin_port = Path(config.state_path), free_port()
     config = replace(config, admin_url=f"http://localhost:{admin_port}")
     async with running(config) as (app, http):
