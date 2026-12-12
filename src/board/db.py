@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     account_id TEXT NOT NULL REFERENCES accounts(id),
     label TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('key', 'web')),
+    kind TEXT NOT NULL CHECK (kind IN ('key', 'web', 'admin')),
     token_hash TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL,
     last_seen_at TEXT,

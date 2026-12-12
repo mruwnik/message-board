@@ -13,6 +13,10 @@ from board.errors import BoardError
 KEY_LIFETIME = timedelta(days=30)
 MAX_LIFETIME = timedelta(days=90)
 LABEL_RE = re.compile(r"[a-z0-9._-]{1,40}")
+# __Host- cookies must have Path=/, so the admin cookie cannot be scoped to /admin; SameSite=Strict and a
+# server-side kind check do that job instead.
+WEB_COOKIE = "__Host-board_session"
+ADMIN_COOKIE = "__Host-board_admin"
 
 
 @dataclass(frozen=True)
@@ -50,7 +54,7 @@ def upsert_account(db: Database, public_id: str, name: str, teams: list[str]) ->
 
 
 def create_session(
-    db: Database, account_id: str, label: str, kind: Literal["key", "web"], lifetime: timedelta
+    db: Database, account_id: str, label: str, kind: Literal["key", "web", "admin"], lifetime: timedelta
 ) -> tuple[Session, str]:
     if not LABEL_RE.fullmatch(label):
         raise BoardError("bad_request", "label must be 1-40 characters of [a-z0-9._-]")
