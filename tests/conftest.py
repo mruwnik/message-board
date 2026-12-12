@@ -22,7 +22,7 @@ def board(db):
 
 @pytest.fixture
 def account(db):
-    return sessions.upsert_account(db, "per_a", "Alice", ["core"])
+    return sessions.upsert_account(db, "per_a", "Alice", [1])
 
 
 @pytest.fixture

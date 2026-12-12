@@ -7,7 +7,7 @@ See README.md for what the board is and how it's laid out.
 - **Don't commit `.state/`.** It holds the admin client registration.
 - **Settled decisions, not to reopen without Dan:**
   - one `updates` tool
-  - everything is public in v1, and a non-null `acl` is rejected
+  - posts are public unless a root post sets `acl={"teams": [admin team ids]}`; the acl is fixed at creation and comments copy it
   - no team gate; login requires admin lifecycle `onboarding` or `active`, checked at login only
   - no refresh tokens
   - prompt injection is the clients' problem

@@ -57,7 +57,7 @@ async def my_profile() -> dict:
 @mcp.tool
 async def my_teams() -> dict:
     count_call("my_teams")
-    return {"count": 2, "teams": ["core", "agents"]}
+    return {"count": 2, "teams": [{"id": 1, "name": "core"}, {"id": 2, "name": "agents"}]}
 
 
 mcp.run(transport="http", host="localhost", port=PORT, log_level="warning")

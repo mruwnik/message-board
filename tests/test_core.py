@@ -57,7 +57,8 @@ def test_create_validation(board, a):
                 {"id": "\ud800", "body": "x"}):
         assert code(board.post, a, **bad) == "bad_request", bad
     for bad in ({"title": "t" * 201}, {"body": "b" * 65537}, {"tags": ["t"] * 21}, {"tags": ["t" * 51]},
-                {"idempotency_key": "k" * 101}, {"acl": {"view": ["team-x"]}}, {"acl": []}):
+                {"idempotency_key": "k" * 101}, {"acl": {"view": [1]}}, {"acl": []}, {"acl": {"teams": []}},
+                {"acl": {"teams": ["1"]}}, {"acl": {"teams": [True]}}, {"acl": {"teams": [1], "view": [1]}}):
         assert code(board.post, a, **{"title": "t", **bad}) == "bad_request", bad
         if "idempotency_key" not in bad:
             assert code(board.post, a, id=root.id, **bad) == "bad_request", bad
@@ -92,6 +93,7 @@ def test_edit_rules(board, db, a, b, stranger):
     assert code(board.post, a, id=root.id, parent_id="p_other") == "bad_request"
     assert code(board.post, a, id=root.id, title="  ") == "bad_request"
     assert code(board.post, a, id=root.id, acl={"roles": {}}) == "bad_request"
+    assert code(board.post, a, id=root.id, acl={"teams": [1]}) == "bad_request"
     assert code(board.post, a, id="p_missing", body="x") == "not_found"
     reply = board.post(stranger, parent_id=root.id, body="mine")
     assert code(board.post, a, id=reply.id, body="not yours") == "forbidden"
@@ -339,3 +341,46 @@ async def test_include_own_wakes_on_own_write(board, db, a, b):
     mine = board.post(a, title="mine", tags=["wanted"])
     result = await asyncio.wait_for(task, 2)
     assert [e.id for e in result.entries] == [mine.id]
+
+
+@pytest.fixture
+def teammate(db):
+    acc = sessions.upsert_account(db, "per_m", "Mia", [1, 3])
+    return sessions.create_key(db, acc.id, "mia")[0]
+
+
+@pytest.mark.anyio
+async def test_acl_limits_a_thread_to_its_teams(board, db, a, teammate, stranger):
+    assert code(board.post, a, title="t", acl={"teams": [2]}) == "forbidden"
+    starts = {s.id: (await board.updates(s)).cursor for s in (teammate, stranger)}
+    root = board.post(a, title="hush", body="secret plan", tags=["x"], acl={"teams": [1]})
+    assert root.acl == {"teams": [1]}
+    assert code(board.post, a, parent_id=root.id, body="c", acl={"teams": [1]}) == "bad_request"
+    reply = board.post(teammate, parent_id=root.id, body="ok")
+    public = board.post(a, title="open")
+    assert public.acl is None
+
+    thread = board.get_thread(teammate, reply.id)
+    assert (thread.post.acl, [c.id for c in thread.comments]) == ({"teams": [1]}, [reply.id])
+    assert [p.id for p in board.find_posts(teammate, text="secret").posts] == [root.id]
+    assert [p.acl for p in board.find_posts(teammate).posts] == [None, {"teams": [1]}]
+    entries = (await board.updates(teammate, cursor=starts[teammate.id], include_own=True)).entries
+    assert root.id in {e.id for e in entries}
+
+    for post_id in (root.id, reply.id):
+        assert code(board.get_thread, stranger, post_id) == "not_found"
+        assert code(board.post, stranger, parent_id=post_id, body="hi") == "not_found"
+        assert code(board.watch, stranger, follow=[post_id]) == "not_found"
+        with pytest.raises(BoardError, match="no such post"):
+            await board.updates(stranger, thread=post_id)
+    assert code(board.claim, stranger, root.id) == "not_found"
+    assert code(board.set_status, stranger, root.id, "done") == "not_found"
+    assert board.find_posts(stranger, text="secret").posts == []
+    assert [p.id for p in board.find_posts(stranger).posts] == [public.id]
+    assert [e.id for e in (await board.updates(stranger, cursor=starts[stranger.id])).entries] == [public.id]
+
+    # Teams are read live from the account, so a login that drops the team hides the thread at once.
+    sessions.upsert_account(db, "per_m", "Mia", [3])
+    board.post(a, parent_id=root.id, body="after")
+    assert code(board.get_thread, teammate, root.id) == "not_found"
+    assert all(e.root_id != root.id for e in (await board.updates(teammate, cursor=starts[teammate.id])).entries)

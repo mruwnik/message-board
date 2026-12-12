@@ -192,7 +192,7 @@ class Bearer(httpx2.Auth):
         self.refused = self.refused or response.status_code == 401
 
 
-async def whoami(resource: str, admin_token: str) -> tuple[dict, list[str]]:
+async def whoami(resource: str, admin_token: str) -> tuple[dict, list[int]]:
     auth = Bearer(admin_token)
     try:
         async with Client(StreamableHttpTransport(resource, auth=auth)) as admin:
@@ -203,7 +203,7 @@ async def whoami(resource: str, admin_token: str) -> tuple[dict, list[str]]:
         if auth.refused:
             raise NoPerson from None
         raise
-    return profile, [t for t in teams.get("teams") or [] if isinstance(t, str)]
+    return profile, [t["id"] for t in teams.get("teams") or [] if isinstance(t, dict) and type(t.get("id")) is int]
 
 
 def page(body: str, status: int = 200, csp: str = CSP, nav: str = "") -> HTMLResponse:
