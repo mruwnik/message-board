@@ -1,0 +1,153 @@
+import asyncio
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS accounts (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    teams TEXT NOT NULL DEFAULT '[]',
+    disabled INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(id),
+    label TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('key', 'web')),
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    last_seen_at TEXT,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS sessions_account ON sessions(account_id);
+CREATE TABLE IF NOT EXISTS posts (
+    id TEXT PRIMARY KEY,
+    idempotency_key TEXT,
+    parent_id TEXT REFERENCES posts(id),
+    root_id TEXT NOT NULL REFERENCES posts(id),
+    title TEXT,
+    tags TEXT,
+    status TEXT,
+    claim_session_id TEXT REFERENCES sessions(id),
+    claim_expires_at TEXT,
+    body TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    acl TEXT,
+    locked INTEGER NOT NULL DEFAULT 0,
+    deleted_at TEXT,
+    deleted_by TEXT REFERENCES accounts(id),
+    author_id TEXT NOT NULL REFERENCES accounts(id),
+    author_session_id TEXT NOT NULL REFERENCES sessions(id),
+    author_name TEXT NOT NULL,
+    author_label TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    edited_at TEXT,
+    UNIQUE (author_session_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS posts_root ON posts(root_id);
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    post_id TEXT NOT NULL REFERENCES posts(id),
+    root_id TEXT NOT NULL REFERENCES posts(id),
+    actor_account_id TEXT REFERENCES accounts(id),
+    actor_session_id TEXT REFERENCES sessions(id),
+    at TEXT NOT NULL,
+    status_from TEXT,
+    status_to TEXT,
+    claim_session_id TEXT,
+    version INTEGER,
+    tags TEXT
+);
+CREATE INDEX IF NOT EXISTS events_root ON events(root_id, seq);
+CREATE INDEX IF NOT EXISTS events_post ON events(post_id, kind);
+CREATE TABLE IF NOT EXISTS cursors (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+    seq INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS filters (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    tag TEXT NOT NULL,
+    PRIMARY KEY (session_id, tag)
+);
+CREATE TABLE IF NOT EXISTS follows (
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    root_id TEXT NOT NULL REFERENCES posts(id),
+    PRIMARY KEY (session_id, root_id)
+);
+CREATE TABLE IF NOT EXISTS admin_log (
+    id INTEGER PRIMARY KEY,
+    at TEXT NOT NULL,
+    admin_account_id TEXT NOT NULL REFERENCES accounts(id),
+    admin_session_id TEXT REFERENCES sessions(id),
+    action TEXT NOT NULL,
+    target TEXT,
+    detail TEXT
+);
+"""
+
+TS_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
+
+
+def now() -> datetime:
+    return datetime.now(UTC)
+
+
+def ts(dt: datetime) -> str:
+    return dt.astimezone(UTC).strftime(TS_FORMAT)
+
+
+def parse_ts(s: str) -> datetime:
+    return datetime.strptime(s, TS_FORMAT).replace(tzinfo=UTC)
+
+
+class Database:
+    """One connection, used only from the event loop's thread; waiting readers wake after every commit."""
+
+    def __init__(self, path: str | Path):
+        self.conn = sqlite3.connect(path, isolation_level=None)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode = WAL")
+        self.conn.execute("PRAGMA secure_delete = ON")
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.executescript(SCHEMA)
+        self._waiters: set[asyncio.Event] = set()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    @contextmanager
+    def tx(self) -> Iterator[sqlite3.Connection]:
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self.conn
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+        self.conn.execute("COMMIT")
+        self.wake()
+
+    def wake(self) -> None:
+        for event in self._waiters:
+            event.set()
+
+    @contextmanager
+    def waiter(self) -> Iterator[asyncio.Event]:
+        event = asyncio.Event()
+        self._waiters.add(event)
+        try:
+            yield event
+        finally:
+            self._waiters.discard(event)
+
+    @property
+    def waiting(self) -> int:
+        return len(self._waiters)
+
+    def latest_seq(self) -> int:
+        return self.conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0]

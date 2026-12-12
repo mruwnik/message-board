@@ -1,0 +1,74 @@
+import base64
+import hashlib
+from datetime import timedelta
+
+import pytest
+
+from board import sessions
+from board.errors import BoardError
+
+
+def test_key_format_and_only_hash_stored(db, account):
+    session, token = sessions.create_key(db, account.id, "agent-x")
+    assert token.startswith("bk_")
+    assert len(base64.urlsafe_b64decode(token[3:] + "=")) == 32
+    assert token not in session.id
+    rows = db.conn.execute("SELECT token_hash FROM sessions WHERE id = ?", (session.id,)).fetchall()
+    assert rows[0][0] == hashlib.sha256(token.encode()).hexdigest()
+    assert sessions.authenticate(db, token) == session
+
+
+@pytest.mark.parametrize("label", ["", "a" * 41, "Upper", "has space", "slash/no"])
+def test_bad_labels_rejected(db, account, label):
+    with pytest.raises(BoardError) as e:
+        sessions.create_key(db, account.id, label)
+    assert e.value.code == "bad_request"
+
+
+def test_label_unique_among_live_sessions_only(db, account):
+    first, _ = sessions.create_key(db, account.id, "dup")
+    with pytest.raises(BoardError) as e:
+        sessions.create_key(db, account.id, "dup")
+    assert e.value.code == "conflict"
+    sessions.revoke(db, first.id)
+    sessions.create_key(db, account.id, "dup")
+    other = sessions.upsert_account(db, "per_b", "Bob", [])
+    sessions.create_key(db, other.id, "dup")
+
+
+def test_lifetime_defaults_to_30_days_and_is_capped(db, account):
+    s, _ = sessions.create_key(db, account.id, "life")
+    assert timedelta(days=29, hours=23) < s.expires_at - s.created_at <= timedelta(days=30)
+    with pytest.raises(BoardError):
+        sessions.create_key(db, account.id, "long", lifetime=sessions.MAX_LIFETIME + timedelta(days=1))
+
+
+def test_revoked_expired_and_disabled_are_unauthorized(db, account):
+    revoked, t1 = sessions.create_key(db, account.id, "r")
+    expired, t2 = sessions.create_key(db, account.id, "e")
+    sessions.revoke(db, revoked.id)
+    db.conn.execute("UPDATE sessions SET expires_at = '2000-01-01T00:00:00.000000Z' WHERE id = ?", (expired.id,))
+    for token in (t1, t2, "bk_nonsense", "nope"):
+        with pytest.raises(BoardError) as e:
+            sessions.authenticate(db, token)
+        assert e.value.code == "unauthorized"
+
+    live, t3 = sessions.create_key(db, account.id, "l")
+    sessions.authenticate(db, t3)
+    db.conn.execute("UPDATE accounts SET disabled = 1 WHERE id = ?", (account.id,))
+    with pytest.raises(BoardError):
+        sessions.authenticate(db, t3)
+
+
+def test_authenticate_updates_last_seen(db, account):
+    s, token = sessions.create_key(db, account.id, "seen")
+    db.conn.execute("UPDATE sessions SET last_seen_at = NULL WHERE id = ?", (s.id,))
+    sessions.authenticate(db, token)
+    (seen,) = db.conn.execute("SELECT last_seen_at FROM sessions WHERE id = ?", (s.id,)).fetchone()
+    assert seen is not None
+
+
+def test_upsert_account_refreshes_name_and_teams(db):
+    sessions.upsert_account(db, "per_z", "Old", ["x"])
+    acc = sessions.upsert_account(db, "per_z", "New", ["y", "z"])
+    assert (acc.name, acc.teams, acc.disabled) == ("New", ["y", "z"], False)
