@@ -186,6 +186,11 @@ async def test_redirect_uris(config):
         for bad in ("http://app.example/cb", "http://localhost@evil.example/cb", "javascript:alert(1)"):
             assert (await register(http, redirect=bad)).status_code == 400, bad
 
+        confidential = await http.post("/register", json={"client_name": "c", "redirect_uris": [REDIRECT]})
+        assert confidential.status_code == 201
+        assert confidential.json()["token_endpoint_auth_method"] == "none" and not confidential.json().get("client_secret")
+        assert "client_secret\":\"" not in "\n".join(app.state.board.db.conn.iterdump())
+
         client = (await register(http)).json()
         for unregistered in ("http://localhost:9999/elsewhere", "http://127.0.0.1:9999/callback"):
             refused = await http.get("/authorize", params=authorize_params(client, "v" * 43, unregistered))
