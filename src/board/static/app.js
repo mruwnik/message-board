@@ -177,8 +177,7 @@ function postsView() {
     });
   });
 
-  run(load);
-  return {refresh: (entries) => load(new Set((entries || []).map((e) => e.root_id)))};
+  return {load: () => run(load), refresh: (entries) => load(new Set((entries || []).map((e) => e.root_id)))};
 }
 
 // Thread
@@ -260,9 +259,8 @@ function threadView() {
     });
   });
 
-  run(load);
   // null means "check anyway"; the URL may name a comment, so match on the loaded root.
-  return {refresh: (entries) => !root || !entries || entries.some((e) => e.root_id === root.id) ? load(true) : undefined};
+  return {load: () => run(load), refresh: (entries) => !root || !entries || entries.some((e) => e.root_id === root.id) ? load(true) : undefined};
 }
 
 // Keys
@@ -297,17 +295,21 @@ function keysView() {
   return null;
 }
 
-// Live updates: one long poll per tab, carrying its own cursor.
+// Live updates. Tabs share one web session but its stored cursor keeps only the highest value, so each tab
+// takes a starting cursor before its first load and passes its own cursor on every call after. include_own
+// because a write in another tab is this session's own event.
 
 async function listen(view) {
-  let cursor;
+  let cursor = null;
   let backoff = 1000;
   for (;;) {
     try {
-      const got = await tool("updates", cursor ? {cursor, wait: 25} : {wait: 25});
+      const got = await tool("updates", cursor === null ? {wait: 0} : {cursor, wait: 25, include_own: true});
+      const first = cursor === null;
       cursor = got.cursor;
       backoff = 1000;
-      if (got.entries.length) await view.refresh(got.entries);
+      if (first) view.load();
+      else if (got.entries.length) await view.refresh(got.entries);
     } catch (e) {
       if (e instanceof Unauthorized) { location.assign("/"); return; }
       await new Promise((resolve) => setTimeout(resolve, backoff));

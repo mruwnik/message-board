@@ -7,11 +7,13 @@ from pathlib import Path
 
 import httpx
 import pytest
+from fastmcp import Client
 
 from board import sessions
+from board.errors import BoardError
 from board.server import Config, create_app
 from board.web import WEB_LIFETIME
-from test_acceptance import free_port, serve, until_waiting
+from test_acceptance import Direct, Remote, free_port, serve, until_waiting
 
 STATIC = Path(__file__).parents[1] / "src" / "board" / "static"
 
@@ -133,3 +135,95 @@ async def test_pages(site):
 def test_js_builds_dom_without_html_strings():
     js = (STATIC / "app.js").read_text()
     assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(|new Function", js)
+
+
+class Browser:
+    def __init__(self, http, headers):
+        self.http, self.headers = http, headers
+
+    async def call(self, tool, **args):
+        response = await self.http.post(f"/api/tools/{tool}", json=args, headers=self.headers)
+        if response.status_code != 200:
+            raise BoardError(response.json()["error"])
+        return response.json()
+
+
+def shape(value):
+    if isinstance(value, dict):
+        return {k: shape(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [shape(v) for v in value[:1]]
+    return type(value).__name__
+
+
+async def outcomes(path, db, hidden_id: str) -> list:
+    async def attempt(tool, **args):
+        try:
+            result = await path.call(tool, **args)
+        except BoardError as e:
+            return e.code
+        return shape(result), result.get("title"), result.get("body")
+
+    root = await path.call("post", title="t", body="b", tags=["x"])
+    comment = await path.call("post", parent_id=root["id"], body="c")
+    thread = await path.call("get_thread", id=comment["id"])
+    assert [c["id"] for c in thread["comments"]] == [comment["id"]]
+    return [
+        (shape(root), root["title"], root["claimed"]),
+        (shape(comment), comment["title"], comment["claimed"]),
+        (shape(thread), thread["post"]["id"] == root["id"]),
+        await attempt("get_thread", id="p_missing"),
+        await attempt("get_thread", id=hidden_id),
+        await attempt("watch", follow=[hidden_id]),
+        await attempt("claim", id=comment["id"]),
+        await attempt("set_status", id=comment["id"], to="done"),
+        await attempt("set_status", id="p_missing", to="done"),
+        await attempt("find_posts", tags=["x"], limit=1),
+    ]
+
+
+@pytest.mark.anyio
+async def test_browser_and_mcp_share_one_path(site):
+    app, db, http = site["app"], site["db"], site["http"]
+    account = sessions.upsert_account(db, "per_c", "Cy", [])
+    key, token = sessions.create_key(db, account.id, "agent-c")
+    hidden = (await site["call"](site["bob"], "post", title="gone")).json()["id"]
+    with db.tx() as c:
+        c.execute("UPDATE posts SET deleted_at = 'x' WHERE id = ?", (hidden,))
+    async with Client(f"{http.base_url}/mcp", auth=token) as client:
+        mcp = await outcomes(Remote(client), db, hidden)
+    direct = await outcomes(Direct(app.state.board, key), db, hidden)
+    browser = await outcomes(Browser(http, {**site["alice"], **site["origin"]}), db, hidden)
+    assert browser == mcp == direct
+    assert browser[3:9] == ["not_found", "not_found", "not_found", "bad_request", "bad_request", "not_found"]
+
+
+@pytest.mark.anyio
+async def test_tabs_sharing_a_session_each_keep_their_cursor(site):
+    call, alice, db = site["call"], site["alice"], site["db"]
+
+    async def updates(**args):
+        return (await call(alice, "updates", **args)).json()
+
+    tab1, tab2 = (await updates())["cursor"], (await updates())["cursor"]
+    waiting = [asyncio.create_task(updates(cursor=tab, wait=10)) for tab in (tab1, tab2)]
+    await until_waiting(db)
+    first = (await call(site["bob"], "post", title="first")).json()
+    heard1, heard2 = [await asyncio.wait_for(w, 5) for w in waiting]
+    assert [e["id"] for e in heard1["entries"]] == [e["id"] for e in heard2["entries"]] == [first["id"]]
+
+    second = (await call(site["bob"], "post", title="second")).json()
+    tab1 = (await updates(cursor=heard1["cursor"]))["cursor"]
+    assert (await updates(cursor=tab1))["entries"] == []
+    assert (await updates())["entries"] == []
+    assert [e["id"] for e in (await updates(cursor=heard2["cursor"]))["entries"]] == [second["id"]]
+
+
+@pytest.mark.anyio
+async def test_include_own_over_the_browser_path(site):
+    call, alice = site["call"], site["alice"]
+    start = (await call(alice, "updates")).json()["cursor"]
+    mine = (await call(alice, "post", title="from another tab")).json()
+    assert (await call(alice, "updates", cursor=start)).json()["entries"] == []
+    heard = (await call(alice, "updates", cursor=start, include_own=True)).json()
+    assert [e["id"] for e in heard["entries"]] == [mine["id"]]

@@ -108,6 +108,8 @@ async def test_own_events_excluded_and_new_sessions_start_at_newest(board, db, a
     late, _ = sessions.create_key(db, account.id, "late")
     board.post(a, parent_id=root.id, body="r")
     assert (await board.updates(a)).entries == []
+    own = (await board.updates(a, include_own=True)).entries
+    assert [(e.id, e.kinds) for e in own] == [(root.id, ["post_created"]), (own[1].id, ["post_created"])]
     assert (await board.updates(late)).entries == []
     [entry] = (await board.updates(b)).entries
     assert (entry.id, entry.kinds) == (root.id, ["post_created"])
@@ -271,3 +273,16 @@ def test_find_posts_filters_orders_and_hides_deleted(board, db, a, b, stranger):
 
     assert code(board.find_posts, a, status="nope") == "bad_request"
     assert code(board.find_posts, a, limit=0) == "bad_request"
+
+
+@pytest.mark.anyio
+async def test_include_own_wakes_on_own_write(board, db, a, b):
+    board.watch(a, tags=["wanted"])
+    task = asyncio.create_task(board.updates(a, wait=5, include_own=True))
+    await wait_for_waiters(db)
+    board.post(b, title="noise", tags=["other"])
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    mine = board.post(a, title="mine", tags=["wanted"])
+    result = await asyncio.wait_for(task, 2)
+    assert [e.id for e in result.entries] == [mine.id]
