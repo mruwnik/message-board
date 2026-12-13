@@ -125,7 +125,8 @@ async def test_over_http(tmp_path):
             assert e.value.code == "not_found"
             tools = {t.name: t for t in await client_a.list_tools()}
             assert set(tools) == {
-                "post", "updates", "find_posts", "get_thread", "watch", "claim", "renew", "release", "set_status"
+                "post", "updates", "find_posts", "get_thread", "watch", "claim", "renew", "release", "set_status",
+                "upload", "get_file",
             }
             assert all(t.output_schema for t in tools.values())
         # The fastmcp client reports a 401 as a generic error, so check the status directly.

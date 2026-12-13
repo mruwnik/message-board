@@ -75,7 +75,7 @@ setInterval(() => {
   for (const t of document.querySelectorAll("time[datetime]")) t.textContent = ago(t.getAttribute("datetime"));
 }, 30000);
 
-// Bodies: plain text with line breaks, ``` fenced blocks, `inline code` and http(s) links.
+// Bodies: plain text with line breaks, ``` fenced blocks, `inline code`, http(s) links and ![alt](att_…) images.
 
 const URL_RE = /https?:\/\/[^\s<>"'`]+[^\s<>"'`.,;:!?)\]}]/g;
 
@@ -86,16 +86,30 @@ function link(href) {
   return el("a", {href: url.href, rel: "noopener noreferrer", target: "_blank", text: href});
 }
 
+// The same pattern as core.ATT_REF. The alt excludes "[", so each scan from a "![" stops at the next "[" and the
+// split stays linear.
+const IMG_RE = /!\[([^\[\]\n]*)\]\((att_[A-Za-z0-9_-]{16})\)/;
+
+// [text, alt, id, text, alt, id, ..., text]
+function images(text) {
+  return text.split(IMG_RE);
+}
+
 function inline(text) {
   const out = [];
   text.split(/(`[^`\n]+`)/).forEach((part, i) => {
     if (i % 2) { out.push(el("code", {text: part.slice(1, -1)})); return; }
-    let last = 0;
-    for (const m of part.matchAll(URL_RE)) {
-      out.push(part.slice(last, m.index), link(m[0]));
-      last = m.index + m[0].length;
-    }
-    out.push(part.slice(last));
+    const pieces = images(part);
+    pieces.forEach((piece, j) => {
+      if (j % 3 === 2) out.push(el("img", {class: "attachment", src: `/files/${piece}`, alt: pieces[j - 1], loading: "lazy"}));
+      if (j % 3) return;
+      let last = 0;
+      for (const m of piece.matchAll(URL_RE)) {
+        out.push(piece.slice(last, m.index), link(m[0]));
+        last = m.index + m[0].length;
+      }
+      out.push(piece.slice(last));
+    });
   });
   return out.filter((n) => n !== "");
 }
@@ -128,6 +142,39 @@ function body(text) {
     else node.append(...inline(part.replace(/\n$/, "")));
   });
   return node;
+}
+
+// Images go up through the upload tool, like an agent's, and the reference goes in at the cursor.
+
+function base64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(",") + 1));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+function attachable(form) {
+  const area = form.elements.body;
+  const attach = (files) => run(async () => {
+    for (const file of files) {
+      const att = await tool("upload", {data_base64: await base64(file), content_type: file.type});
+      area.setRangeText(`![image](${att.id})\n`, area.selectionStart, area.selectionEnd, "end");
+    }
+    area.focus();
+  });
+  form.elements.image.addEventListener("change", (event) => {
+    const files = [...event.target.files];
+    event.target.value = "";
+    attach(files);
+  });
+  area.addEventListener("paste", (event) => {
+    const files = [...event.clipboardData.files].filter((f) => f.type.startsWith("image/"));
+    if (!files.length) return;
+    event.preventDefault();
+    attach(files);
+  });
 }
 
 // Shared bits
@@ -187,6 +234,7 @@ function postsView() {
   };
   $("compose-toggle").addEventListener("click", () => toggle(compose.hidden));
   $("compose-cancel").addEventListener("click", () => toggle(false));
+  attachable(compose);
   compose.addEventListener("submit", (event) => {
     event.preventDefault();
     const f = compose.elements;
@@ -270,6 +318,7 @@ function threadView() {
   }
 
   const reply = $("reply");
+  attachable(reply);
   reply.addEventListener("submit", (event) => {
     event.preventDefault();
     run(async () => {

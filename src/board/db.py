@@ -82,6 +82,17 @@ CREATE TABLE IF NOT EXISTS follows (
     since_seq INTEGER NOT NULL,
     PRIMARY KEY (session_id, root_id)
 );
+CREATE TABLE IF NOT EXISTS attachments (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(id),
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    post_id TEXT REFERENCES posts(id),
+    content_type TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS attachments_post ON attachments(post_id);
 CREATE TABLE IF NOT EXISTS oauth_clients (
     client_id TEXT PRIMARY KEY,
     info TEXT NOT NULL,

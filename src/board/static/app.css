@@ -169,6 +169,9 @@ a.tag:hover { color: var(--text); text-decoration: none; }
 .body { margin-top: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .body pre { white-space: pre; margin: 8px 0; }
 .body:empty { display: none; }
+.body img.attachment { display: block; max-width: 100%; height: auto; margin: 8px 0; border-radius: 6px; }
+.attach input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.attach:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 12px 0; }
 .actions .spacer { flex: 1; }
 .actions .lease { color: var(--muted); font-size: 0.85rem; }
