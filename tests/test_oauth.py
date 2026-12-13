@@ -44,7 +44,7 @@ async def start(http, client, verifier, jar: dict, redirect: str = REDIRECT, **p
 
 
 async def to_consent(http, url: str, jar: dict) -> httpx.Response:
-    """GETs a consent URL, logging in through the stub first if the browser has no web session."""
+    """GETs a consent URL, logging in through the stub first as the board asks."""
     page = await http.get(url, headers=as_header(jar))
     if page.status_code != 303:
         return page
@@ -94,7 +94,7 @@ async def mcp_status(http, token: str) -> int:
 
 
 @pytest.mark.anyio
-async def test_mcp_login_flow(config):
+async def test_mcp_login_flow(config, admin):
     async with running(config) as (app, http):
         registered = await register(http)
         assert registered.status_code == 201
@@ -129,9 +129,16 @@ async def test_mcp_login_flow(config):
         for secret in (token, code, "test_access_token_", "test_refresh_token_"):
             assert secret not in dump
 
-        # Consent is asked again for every authorization, even with a live web session.
+        # Every authorization goes through admin and consent again, even with a live web session, so admin's
+        # teams and lifecycle are read at each MCP login.
+        teams = db.conn.execute("SELECT teams FROM accounts").fetchone()[0]
+        with db.tx() as c:
+            c.execute("UPDATE accounts SET teams = '[]'")
+        calls_before = admin["calls"].read_text().split()
         _, again = await get_code(http, client, verifier, jar)
         assert field(again, "label") == "claude-code-2"
+        assert admin["calls"].read_text().split()[len(calls_before):] == ["my_profile", "my_teams"]
+        assert db.conn.execute("SELECT teams FROM accounts").fetchone()[0] == teams
 
         revoked = await http.post(
             f"/api/keys/{session.id}/revoke", headers={**as_header(jar), "Origin": str(http.base_url)}

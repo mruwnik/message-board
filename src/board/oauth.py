@@ -8,7 +8,7 @@ import re
 import secrets
 import time
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from urllib.parse import urlencode, urlsplit
 
 from fastmcp.server.auth.auth import AccessToken, OAuthProvider
@@ -63,6 +63,10 @@ class Pending:
     params: AuthorizationParams
     browser_hash: str
     expires: float
+    # Consent needs an admin login made for this request, so admin's teams and lifecycle are read at every MCP
+    # login. The ticket only reaches the browser through admin's callback; the session it brings is bound here.
+    ticket_hash: str = ""
+    session_id: str = ""
 
 
 class Code(AuthorizationCode):
@@ -258,7 +262,16 @@ Approving sends it a key and returns you to <strong>{html.escape(target.netloc)}
         try:
             session = web_session(request)
         except BoardError:
-            return await start_login(self.admin, f"{CONSENT_PATH}?{urlencode({'req': req})}")
+            session = None
+        ticket = request.query_params.get("login", "")
+        if session is not None and pending.ticket_hash and hmac.compare_digest(
+            sessions.hash_token(ticket), pending.ticket_hash
+        ):
+            pending = self.pending[req] = replace(pending, ticket_hash="", session_id=session.id)
+        if session is None or session.id != pending.session_id:
+            ticket = secrets.token_urlsafe(32)
+            self.pending[req] = replace(pending, ticket_hash=sessions.hash_token(ticket))
+            return await start_login(self.admin, f"{CONSENT_PATH}?{urlencode({'req': req, 'login': ticket})}")
         label = default_label(self.db, session.account_id, pending.client.client_name)
         return self.render(req, session, pending.client, pending.params, label)
 
