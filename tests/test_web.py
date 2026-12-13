@@ -344,3 +344,19 @@ def test_the_admin_url_must_be_named(monkeypatch, env, starts):
     else:
         with pytest.raises(SystemExit, match="BOARD_ADMIN_URL"):
             Config.from_env()
+
+
+@pytest.mark.anyio
+async def test_whoami_warns_only_about_unparseable_teams(monkeypatch, caplog):
+    class FakeClient:
+        def __init__(self, *a, **k): ...
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): ...
+        async def call_tool(self, name, args):
+            return {"teams": [{"id": 1, "name": "a"}, {"id": 1, "name": "a"}, 2, {"name": "x"}]} if name == "my_teams" else {}
+
+    monkeypatch.setattr(web, "Client", FakeClient)
+    monkeypatch.setattr(web, "tool_data", lambda r: r)
+    _, named = await web.whoami("http://x", "t")
+    assert named == {1: "a", 2: None}
+    assert "ignored 1 of admin's teams" in caplog.text

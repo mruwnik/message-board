@@ -205,9 +205,10 @@ async def whoami(resource: str, admin_token: str) -> tuple[dict, dict[int, str |
         raise
     listed = teams.get("teams") or []
     named = sessions.parse_teams(listed)
-    if len(named) < len(listed):
+    unparsed = sum(1 for t in listed if not sessions.parse_teams([t]))
+    if unparsed:
         # Fails closed, so a change in admin's shape would otherwise show only as refused acls.
-        log.warning("ignored %d of admin's teams without an integer id", len(listed) - len(named))
+        log.warning("ignored %d of admin's teams without an integer id", unparsed)
     return profile, named
 
 
