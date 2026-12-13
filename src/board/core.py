@@ -12,12 +12,14 @@ from typing import Any, Literal
 
 from board.db import Database, now, parse_ts, ts
 from board.errors import BoardError
-from board.sessions import Session, live_session
+from board.sessions import Session, live_session, parse_teams
 
-Role = Literal["view", "comment", "claim", "edit", "owner"]
-ROLES: tuple[Role, ...] = ("view", "comment", "claim", "edit", "owner")
+# "assign" is the current assignee's account: it may pass the post on or clear it, and edit nothing.
+Role = Literal["view", "comment", "claim", "assign", "edit", "owner"]
+ROLES: tuple[Role, ...] = ("view", "comment", "claim", "assign", "edit", "owner")
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 100
+MAX_PEOPLE = 50
 MAX_WAIT = 50
 PREVIEW_CHARS = 200
 MAX_SEQ = 2**63 - 1
@@ -51,7 +53,14 @@ def sniff(data: bytes) -> str | None:
     return None
 
 
-def role_of(session: Session, post: Mapping[str, Any]) -> Role | None:
+@dataclass(frozen=True)
+class Principal:
+    """An account judged without a session of its own, such as the target of an assignment."""
+    account_id: str
+    teams: dict[int, str | None]
+
+
+def role_of(session: Session | Principal, post: Mapping[str, Any]) -> Role | None:
     """The single permission and visibility rule; None means the post is hidden."""
     if post["deleted_at"] is not None:
         return None
@@ -60,6 +69,8 @@ def role_of(session: Session, post: Mapping[str, Any]) -> Role | None:
         return None
     if post["author_id"] == session.account_id:
         return "owner"
+    if post["assignee_id"] == session.account_id:
+        return "assign"
     return "claim"
 
 
@@ -77,6 +88,12 @@ def require(session: Session, post: Mapping[str, Any] | None, role: Role) -> Non
 
 
 @dataclass
+class Person:
+    id: str
+    name: str
+
+
+@dataclass
 class Post:
     id: str
     parent_id: str | None
@@ -86,6 +103,8 @@ class Post:
     status: str | None
     body: str
     version: int
+    author_id: str
+    assignee: Person | None
     author_name: str
     author_label: str
     created_at: str
@@ -109,6 +128,8 @@ class Summary:
     title: str
     status: str
     tags: list[str]
+    author_id: str
+    assignee: Person | None
     author_name: str
     author_label: str
     preview: str
@@ -131,6 +152,11 @@ class Attachment:
 class File:
     content_type: str
     data: bytes
+
+
+@dataclass
+class People:
+    people: list[Person]
 
 
 @dataclass
@@ -159,6 +185,8 @@ class Entry:
     root_id: str
     title: str | None
     status: str | None
+    author_id: str
+    assignee: Person | None
     author_name: str
     author_label: str
     preview: str
@@ -180,22 +208,25 @@ class Updates:
     more: bool
 
 
-POST_SQL = """
-    SELECT p.*, e.seq FROM posts p JOIN events e ON e.post_id = p.id AND e.kind = 'post_created'
+ASSIGNEE_NAME = "(SELECT a.name FROM accounts a WHERE a.id = p.assignee_id) AS assignee_name"
+
+POST_SQL = f"""
+    SELECT p.*, e.seq, {ASSIGNEE_NAME} FROM posts p JOIN events e ON e.post_id = p.id AND e.kind = 'post_created'
 """
 
 # Filtering on e.root_id lets events_root yield rows in seq order, so a page reads only its own rows.
 THREAD_SQL = POST_SQL + " WHERE e.root_id = ? AND p.parent_id IS NOT NULL AND e.seq > ? ORDER BY e.seq"
 
-RELEVANT_SQL = """
+RELEVANT_SQL = f"""
     SELECT e.seq, e.kind, e.post_id, e.root_id, substr(p.body, 1, :preview) AS preview, p.author_id, p.author_name, p.author_label,
-           p.deleted_at, p.acl, r.title, r.status, r.deleted_at AS root_deleted_at
+           p.deleted_at, p.acl, p.assignee_id, {ASSIGNEE_NAME}, r.title, r.status, r.deleted_at AS root_deleted_at
     FROM events e JOIN posts p ON p.id = e.post_id JOIN posts r ON r.id = e.root_id
     WHERE e.seq > :start AND e.seq <= :latest
       AND (:own OR e.actor_session_id IS NOT :sid)
       AND (
         e.root_id = :thread
         OR EXISTS (SELECT 1 FROM follows f WHERE f.session_id = :sid AND f.root_id = e.root_id AND e.seq > f.since_seq)
+        OR (e.kind = 'assigned' AND e.assignee_to = :account)
         OR (e.kind = 'post_created' AND e.post_id = e.root_id AND (
             NOT EXISTS (SELECT 1 FROM filters WHERE session_id = :sid)
             OR EXISTS (SELECT 1 FROM json_each(e.tags) t
@@ -204,12 +235,12 @@ RELEVANT_SQL = """
     ORDER BY e.seq
 """
 
-FIND_SQL = """
-    SELECT p.*,
+FIND_SQL = f"""
+    SELECT p.*, {ASSIGNEE_NAME},
            (SELECT COUNT(*) FROM posts c WHERE c.root_id = p.id AND c.parent_id IS NOT NULL
                                            AND c.deleted_at IS NULL) AS comments,
            (SELECT e.at FROM events e WHERE e.root_id = p.id ORDER BY e.seq DESC LIMIT 1) AS last_activity_at
-    FROM posts p WHERE p.parent_id IS NULL {where}
+    FROM posts p WHERE p.parent_id IS NULL {{where}}
     ORDER BY (SELECT MAX(e.seq) FROM events e WHERE e.root_id = p.id) DESC
 """
 
@@ -223,6 +254,10 @@ def claim_state(session: Session, row: Mapping[str, Any]) -> tuple[bool, str | N
     return True, expires if row["claim_session_id"] == session.id else None
 
 
+def assignee(row: Mapping[str, Any]) -> Person | None:
+    return Person(row["assignee_id"], row["assignee_name"]) if row["assignee_id"] else None
+
+
 def to_post(row: sqlite3.Row, session: Session) -> Post:
     claimed, lease = claim_state(session, row) if row["parent_id"] is None else (None, None)
     return Post(
@@ -234,6 +269,8 @@ def to_post(row: sqlite3.Row, session: Session) -> Post:
         status=row["status"],
         body=row["body"],
         version=row["version"],
+        author_id=row["author_id"],
+        assignee=assignee(row),
         author_name=row["author_name"],
         author_label=row["author_label"],
         created_at=row["created_at"],
@@ -291,12 +328,17 @@ def add_follow(c: sqlite3.Connection, session_id: str, root_id: str) -> None:
     )
 
 
-def check_limit(limit: int | None) -> int:
+def check_limit(limit: int | None, most: int = MAX_LIMIT) -> int:
     if limit is None:
         return DEFAULT_LIMIT
-    if not 1 <= limit <= MAX_LIMIT:
-        raise BoardError("bad_request", f"limit must be 1 to {MAX_LIMIT}")
+    if not 1 <= limit <= most:
+        raise BoardError("bad_request", f"limit must be 1 to {most}")
     return limit
+
+
+def like(text: str) -> str:
+    check_text("text", text, MAX_TITLE_CHARS)
+    return "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
 def check_seq(seq: int) -> int:
@@ -465,7 +507,7 @@ class Board:
         row = self.load(id)
         require(session, row, role)
         if row["parent_id"] is not None:
-            raise BoardError("bad_request", "claims and status are on root posts; use root_id")
+            raise BoardError("bad_request", "claims, status and assignment are on root posts; use root_id")
         return row
 
     def _expire(self, c: sqlite3.Connection, at: str, post_id: str | None = None) -> None:
@@ -565,6 +607,52 @@ class Board:
             )
         return Status(row["id"], to, row["claim_expires_at"] if keep else None)
 
+    def assign(self, session: Session, id: str, to: str | None) -> Post:
+        """to is an account id, "me" or None to clear. Moving it off the claim holder's account ends the claim."""
+        session = live_session(self.db, session.id)
+        with self.db.tx() as c:
+            row = self._root(session, id, "view")
+            if not allows(session, row, "assign"):
+                raise BoardError("forbidden", "only the author, an editor or the current assignee can change the assignee")
+            target = session.account_id if to == "me" else to
+            if target is not None:
+                check_text("to", target, MAX_KEY_CHARS)
+                account = c.execute("SELECT * FROM accounts WHERE id = ?", (target,)).fetchone()
+                if account is None:
+                    raise BoardError("not_found", "no such account")
+                if account["disabled"]:
+                    raise BoardError("bad_request", "that account is disabled")
+                if role_of(Principal(target, parse_teams(json.loads(account["teams"]))), row) is None:
+                    raise BoardError("bad_request", "that account cannot see this post")
+            if target != row["assignee_id"]:
+                at = ts(now())
+                self._expire(c, at, row["id"])
+                row = self.load(row["id"])
+                c.execute("UPDATE posts SET assignee_id = ? WHERE id = ?", (target, row["id"]))
+                self._event(c, session, "assigned", row["id"], row["id"], at,
+                            assignee_from=row["assignee_id"], assignee_to=target)
+                holder = row["claim_session_id"]
+                if holder is not None and target is not None and target != c.execute(
+                        "SELECT account_id FROM sessions WHERE id = ?", (holder,)).fetchone()[0]:
+                    to_status = "open" if row["status"] == "in_progress" else row["status"]
+                    c.execute("UPDATE posts SET status = ?, claim_session_id = NULL, claim_expires_at = NULL"
+                              " WHERE id = ?", (to_status, row["id"]))
+                    self._event(c, session, "released", row["id"], row["id"], at,
+                                status_from=row["status"], status_to=to_status, claim_session_id=holder)
+        return to_post(self.load(row["id"]), session)
+
+    def find_people(self, session: Session, text: str | None = None, limit: int | None = None) -> People:
+        """Accounts that have logged in and are not disabled, newest first; text is a case-insensitive substring
+        of the name."""
+        live_session(self.db, session.id)
+        limit = check_limit(limit, MAX_PEOPLE)
+        where, args = ("AND name LIKE ? ESCAPE '\\'", [like(text)]) if text else ("", [])
+        rows = self.db.conn.execute(
+            f"SELECT id, name FROM accounts WHERE disabled = 0 {where} ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            (*args, limit),
+        )
+        return People([Person(r["id"], r["name"]) for r in rows])
+
     def upload(self, session: Session, data_base64: str, content_type: str) -> Attachment:
         session = live_session(self.db, session.id)
         too_big = BoardError("bad_request", f"an image is at most {MAX_ATTACHMENT_BYTES // 2**20} MB")
@@ -639,9 +727,10 @@ class Board:
         tags: list[str] | None = None,
         text: str | None = None,
         limit: int | None = None,
+        assigned_to: str | None = None,
     ) -> Found:
         """Root posts, newest activity first. Every given tag must match; text is a case-insensitive substring
-        of the title or body."""
+        of the title or body; assigned_to is an account id or "me"."""
         session = live_session(self.db, session.id)
         limit = check_limit(limit)
         where, args = [], []
@@ -653,9 +742,11 @@ class Board:
         for tag in clean_tags(tags or []):
             where.append("EXISTS (SELECT 1 FROM json_each(p.tags) WHERE value = ?)")
             args.append(tag)
+        if assigned_to is not None:
+            where.append("p.assignee_id = ?")
+            args.append(session.account_id if assigned_to == "me" else check_text("assigned_to", assigned_to, MAX_KEY_CHARS))
         if text:
-            check_text("text", text, MAX_TITLE_CHARS)
-            pattern = "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            pattern = like(text)
             where.append("(p.title LIKE ? ESCAPE '\\' OR p.body LIKE ? ESCAPE '\\')")
             args += [pattern, pattern]
         rows = self.db.conn.execute(FIND_SQL.format(where="".join(f" AND {w}" for w in where)), args)
@@ -668,7 +759,7 @@ class Board:
             claimed, lease = claim_state(session, r)
             found.append(Summary(
                 id=r["id"], title=r["title"], status=r["status"], tags=json.loads(r["tags"]),
-                author_name=r["author_name"], author_label=r["author_label"], preview=r["body"][:PREVIEW_CHARS],
+                author_id=r["author_id"], assignee=assignee(r), author_name=r["author_name"], author_label=r["author_label"], preview=r["body"][:PREVIEW_CHARS],
                 comments=r["comments"], claimed=claimed, lease_expires_at=lease,
                 created_at=r["created_at"], last_activity_at=r["last_activity_at"],
                 acl=json.loads(r["acl"]) if r["acl"] else None,
@@ -746,7 +837,8 @@ class Board:
         session = live_session(self.db, session_id)
         latest = self.db.latest_seq()
         rows = self.db.conn.execute(RELEVANT_SQL, {"start": start, "latest": latest, "sid": session.id, "own": include_own,
-                                                     "thread": thread, "preview": PREVIEW_CHARS})
+                                                     "thread": thread, "preview": PREVIEW_CHARS,
+                                                     "account": session.account_id})
         entries: dict[str, Entry] = {}
         cursor, more = latest, False
         for r in rows:
@@ -765,6 +857,8 @@ class Board:
                     root_id=r["root_id"],
                     title=None if root_gone else r["title"],
                     status=None if root_gone else r["status"],
+                    author_id=r["author_id"],
+                    assignee=None if gone else assignee(r),
                     author_name=r["author_name"],
                     author_label=r["author_label"],
                     preview="" if gone else r["preview"],

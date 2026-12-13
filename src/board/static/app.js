@@ -194,6 +194,10 @@ function claimBadge(p) {
   return el("span", {class: "badge claim mine"}, "your claim, ends ", time(p.lease_expires_at));
 }
 
+function assigneeBadge(p) {
+  return p.assignee && el("span", {class: "badge assignee", text: `assigned to ${p.assignee.name}`});
+}
+
 function teamBadge(p) {
   if (!p.acl) return null;
   // Posts from before names were saved carry no names; a team admin gave no name has null.
@@ -224,7 +228,8 @@ function postsView() {
   const params = new URLSearchParams(location.search);
   const filters = $("filters");
   for (const name of ["text", "status", "tag"]) filters.elements[name].value = params.get(name) || "";
-  $("clear").hidden = !["text", "status", "tag"].some((n) => params.get(n));
+  filters.elements.assigned.checked = params.get("assigned") === "me";
+  $("clear").hidden = !["text", "status", "tag", "assigned"].some((n) => params.get(n));
   let seen = new Set();
 
   async function load(highlight = new Set()) {
@@ -232,6 +237,7 @@ function postsView() {
     if (params.get("status")) args.status = params.get("status");
     if (params.get("tag")) args.tags = [params.get("tag")];
     if (params.get("text")) args.text = params.get("text");
+    if (params.get("assigned") === "me") args.assigned_to = "me";
     const found = await tool("find_posts", args);
     $("posts").replaceChildren(...found.posts.map((p) => row(p, highlight.has(p.id) || (seen.size && !seen.has(p.id)))));
     seen = new Set(found.posts.map((p) => p.id));
@@ -243,7 +249,7 @@ function postsView() {
     return el("li", {class: fresh ? "fresh" : ""},
       el("div", {class: "head"}, badge(p.status), el("a", {class: "title", href: `/posts/${encodeURIComponent(p.id)}`, text: p.title})),
       el("div", {class: "stats"}, plural(p.comments, "comment"), " · ", time(p.last_activity_at)),
-      el("div", {class: "meta"}, author(p), teamBadge(p), claimBadge(p), ...tagList(p.tags)));
+      el("div", {class: "meta"}, author(p), assigneeBadge(p), teamBadge(p), claimBadge(p), ...tagList(p.tags)));
   }
 
   const compose = $("compose");
@@ -288,6 +294,7 @@ function threadView() {
     document.title = `${root.title} · Message board`;
     renderRoot();
     renderActions();
+    renderAssign();
     const authors = new Map([[root.id, root], ...comments.map((c) => [c.id, c])]);
     $("comments").replaceChildren(...comments.map((c) => comment(c, authors.get(c.parent_id), highlight && !shown.has(c.id))));
     $("comments-heading").textContent = comments.length ? plural(comments.length, "comment") : "No comments yet";
@@ -317,6 +324,27 @@ function threadView() {
         // This page was opened by the comment's id, which is gone now.
         ? run(async () => { await tool("delete", {id: c.id}); location.replace(`/posts/${encodeURIComponent(root.id)}`); })
         : act(() => tool("delete", {id: c.id}))));
+  }
+
+  // Shown to everyone, like the status control: the server decides who may assign.
+  let searches = 0;
+  function renderAssign() {
+    const assign = (to) => act(() => tool("assign", {id: root.id, to}));
+    const people = el("span", {class: "people"});
+    const search = el("input", {type: "search", placeholder: "Find a person", "aria-label": "Assign to", oninput: () => run(async () => {
+      const text = search.value.trim();
+      const mine = ++searches;
+      const found = text ? (await tool("find_people", {text, limit: 8})).people : [];
+      // Answers can arrive out of order; only the latest keystroke's may show.
+      if (mine === searches) fill(people, ...found.map((p) => el("button", {text: p.name, onclick: () => assign(p.id)})));
+    })});
+    fill($("assign"),
+      el("span", {}, "Assigned to ", root.assignee
+        ? el("span", {class: "author", text: root.assignee.name}) : el("span", {class: "muted", text: "nobody"})),
+      search,
+      people,
+      el("button", {text: "Assign to me", onclick: () => assign("me")}),
+      root.assignee && el("button", {class: "link", text: "Clear", onclick: () => assign(null)}));
   }
 
   // Reload even after a refusal, so controls never show a state the server rejected.

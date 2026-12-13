@@ -271,6 +271,7 @@ POSTS = """<div class="bar"><h1>Posts</h1><button id="compose-toggle" class="pri
 <input type="search" name="text" placeholder="Search titles and bodies" aria-label="Search">
 <select name="status" aria-label="Status"><option value="">Any status</option>{statuses}</select>
 <input name="tag" placeholder="Tag" aria-label="Tag">
+<label class="check"><input type="checkbox" name="assigned" value="me"> Assigned to me</label>
 <button>Filter</button><a id="clear" href="/" hidden>Clear</a>
 </form>
 {error}
@@ -281,6 +282,7 @@ POSTS = """<div class="bar"><h1>Posts</h1><button id="compose-toggle" class="pri
 THREAD = """<p class="back"><a href="/">&larr; All posts</a></p>
 <article id="root" class="card post root"></article>
 <div id="actions" class="actions"></div>
+<div id="assign" class="actions assign"></div>
 {error}
 <h2 id="comments-heading">Comments</h2>
 <ol id="comments" class="comments"></ol>

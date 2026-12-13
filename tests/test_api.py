@@ -75,6 +75,12 @@ async def test_every_tool_works_with_a_web_cookie(site):
     assert (await call(bob, "renew", id=root["id"])).json()["lease_expires_at"] >= claimed["lease_expires_at"]
     assert (await call(bob, "release", id=root["id"])).json()["status"] == "open"
     assert (await call(alice, "set_status", id=root["id"], to="done", expect="open")).json()["status"] == "done"
+    assert (await call(alice, "find_people", text="bo")).json() == {"people": [{"id": "per_b", "name": "Bob"}]}
+    assigned = (await call(alice, "assign", id=root["id"], to="per_b")).json()
+    assert (assigned["author_id"], assigned["assignee"]) == ("per_a", {"id": "per_b", "name": "Bob"})
+    assert (await call(bob, "assign", id=root["id"], to="me")).json()["assignee"]["id"] == "per_b"
+    assert [p["id"] for p in (await call(bob, "find_posts", assigned_to="me")).json()["posts"]] == [root["id"]]
+    assert (await call(bob, "assign", id=root["id"], to=None)).json()["assignee"] is None
     private = (await call(alice, "post", title="team only", acl={"teams": [99]})).json()
     assert private["acl"] == {"teams": [99], "names": ["Internal systems"]}
     assert (await call(bob, "get_thread", id=private["id"])).status_code == 404
