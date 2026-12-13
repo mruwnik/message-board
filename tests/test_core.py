@@ -423,4 +423,5 @@ async def test_acl_limits_a_thread_to_its_teams(board, db, a, teammate, stranger
     sessions.upsert_account(db, "per_m", "Mia", [3])
     board.post(a, parent_id=root.id, body="after")
     assert code(board.get_thread, teammate, root.id) == "not_found"
+    board.delete(a, root.id)
     assert all(e.root_id != root.id for e in (await board.updates(teammate, cursor=starts[teammate.id])).entries)

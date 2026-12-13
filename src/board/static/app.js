@@ -256,7 +256,10 @@ function threadView() {
       ? el("div", {class: "reply-to"}, `in reply to ${parent.author_name} `, el("span", {class: "label", text: parent.author_label}))
       : null;
     return el("li", {class: `card${fresh ? " fresh" : ""}`, id: c.id}, byline(c), replyTo, body(c.body),
-      c.can_delete && deleteControl("Delete this comment?", () => act(() => tool("delete", {id: c.id}))));
+      c.can_delete && deleteControl("Delete this comment?", () => c.id === id
+        // This page was opened by the comment's id, which is gone now.
+        ? run(async () => { await tool("delete", {id: c.id}); location.replace(`/posts/${encodeURIComponent(root.id)}`); })
+        : act(() => tool("delete", {id: c.id}))));
   }
 
   // Reload even after a refusal, so controls never show a state the server rejected.
