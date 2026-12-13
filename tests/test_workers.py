@@ -4,7 +4,7 @@ from datetime import timedelta
 
 import pytest
 from fastmcp import Client
-from test_admin import BASE, Env, env, error  # noqa: F401
+from test_admin import Env, env, error  # noqa: F401
 from test_api import running
 
 from board import sessions
