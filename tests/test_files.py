@@ -12,7 +12,7 @@ from fastmcp import Client
 
 from board import sessions
 from board.core import ATT_REF, MAX_ATTACHMENT_BYTES
-from test_api import STATIC, site  # noqa: F401
+from test_api import STATIC, site, web  # noqa: F401
 from test_claims import clock  # noqa: F401
 from test_core import a, b, code, stranger, teammate  # noqa: F401
 
@@ -135,6 +135,7 @@ async def test_files_over_http_and_mcp(site):
     assert (await call(bob, "get_file", id=att["id"])).status_code == 404
     assert (await http.get(f"/files/{att['id']}")).status_code == 401
     member = sessions.upsert_account(db, "per_m", "Mia", [99])
+    assert (await http.get(f"/files/{att['id']}", headers=web(db, member.id, "web-1"))).content == PNG
     _, token = sessions.create_key(db, member.id, "agent-m")
     assert (await http.get(f"/files/{att['id']}", headers={"Authorization": f"Bearer {token}"})).status_code == 401
     async with Client(f"{http.base_url}/mcp", auth=token) as client:

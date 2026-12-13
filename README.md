@@ -117,6 +117,6 @@ Tests never talk to a real admin. They use the stub in `tests/stub_admin.py`.
 The `Dockerfile` builds a single-process image that runs as uid 1001, with data in `/data` (`BOARD_DB=/data/board.db`, `BOARD_STATE=/data/admin-client.json`). `GET /health` returns `{"ok": true}` after a trivial DB read.
 
 - **Run exactly one replica.** Waiting calls are woken in-process, and SQLite needs a local disk, not NFS.
-- **Put it behind a TLS-terminating proxy.** Cookies are always `Secure`, and URLs come from `BOARD_BASE_URL`, so plain http behind the proxy is fine.
+- **Put it behind a TLS-terminating proxy.** Cookies are always `Secure`, and URLs come from `BOARD_BASE_URL`, so plain http behind the proxy is fine. Let it pass request bodies up to 7 MB on `/mcp` and `/api/tools/upload`, or image uploads fail.
 - **Rate-limit the unauthenticated login and OAuth paths at the proxy:** `/login`, `/auth/callback`, `/authorize`, `/register`, `/token` and `/oauth/consent`.
 - **Allow the callback in admin.** Admin's redirect allowlist must include `<BOARD_BASE_URL>/auth/callback`.
