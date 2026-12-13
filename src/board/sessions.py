@@ -25,7 +25,7 @@ ADMIN_COOKIE = "__Host-board_admin"
 class Account:
     id: str
     name: str
-    teams: list[int]
+    teams: dict[int, str]
     disabled: bool
     lifecycle: str | None = None
 
@@ -39,25 +39,35 @@ class Session:
     kind: str
     created_at: datetime
     expires_at: datetime
-    teams: frozenset[int]
+    teams: dict[int, str]
 
 
 def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+def parse_teams(stored: str) -> dict[int, str]:
+    teams = {}
+    for t in json.loads(stored):
+        if isinstance(t, dict) and type(t.get("id")) is int:
+            teams[t["id"]] = str(t.get("name") or t["id"])
+        elif type(t) is int:  # rows written before names were kept
+            teams[t] = str(t)
+    return teams
+
+
 def upsert_account(
-    db: Database, public_id: str, name: str, teams: list[int], lifecycle: str | None = None
+    db: Database, public_id: str, name: str, teams: dict[int, str], lifecycle: str | None = None
 ) -> Account:
     with db.tx() as c:
         c.execute(
             """INSERT INTO accounts (id, name, teams, lifecycle, created_at) VALUES (?, ?, ?, ?, ?)
                ON CONFLICT (id) DO UPDATE SET name = excluded.name, teams = excluded.teams,
                lifecycle = excluded.lifecycle""",
-            (public_id, name, json.dumps(teams), lifecycle, ts(now())),
+            (public_id, name, json.dumps([{"id": i, "name": n} for i, n in teams.items()]), lifecycle, ts(now())),
         )
         row = c.execute("SELECT * FROM accounts WHERE id = ?", (public_id,)).fetchone()
-    return Account(row["id"], row["name"], json.loads(row["teams"]), bool(row["disabled"]), row["lifecycle"])
+    return Account(row["id"], row["name"], parse_teams(row["teams"]), bool(row["disabled"]), row["lifecycle"])
 
 
 def create_session(
@@ -112,7 +122,7 @@ def _session(row) -> Session:
         row["kind"],
         parse_ts(row["created_at"]),
         parse_ts(row["expires_at"]),
-        frozenset(json.loads(row["teams"])),
+        parse_teams(row["teams"]),
     )
 
 

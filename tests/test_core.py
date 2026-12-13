@@ -26,7 +26,7 @@ def b(keys):
 
 @pytest.fixture
 def stranger(db):
-    acc = sessions.upsert_account(db, "per_s", "Sam", [])
+    acc = sessions.upsert_account(db, "per_s", "Sam", {})
     return sessions.create_key(db, acc.id, "sam")[0]
 
 
@@ -345,7 +345,7 @@ async def test_include_own_wakes_on_own_write(board, db, a, b):
 
 @pytest.fixture
 def teammate(db):
-    acc = sessions.upsert_account(db, "per_m", "Mia", [1, 3])
+    acc = sessions.upsert_account(db, "per_m", "Mia", {1: "core", 3: "ops"})
     return sessions.create_key(db, acc.id, "mia")[0]
 
 
@@ -356,16 +356,16 @@ async def test_acl_limits_a_thread_to_its_teams(board, db, a, teammate, stranger
     assert code(board.post, a, title="retry", idempotency_key="r", acl={"teams": [1]}) == "conflict"
     starts = {s.id: (await board.updates(s)).cursor for s in (teammate, stranger)}
     root = board.post(a, title="hush", body="secret plan", tags=["x"], acl={"teams": [1]})
-    assert root.acl == {"teams": [1]}
+    assert root.acl == {"teams": [1], "names": ["core"]}
     assert code(board.post, a, parent_id=root.id, body="c", acl={"teams": [1]}) == "bad_request"
     reply = board.post(teammate, parent_id=root.id, body="ok")
     public = board.post(a, title="open")
     assert public.acl is None
 
     thread = board.get_thread(teammate, reply.id)
-    assert (thread.post.acl, [c.id for c in thread.comments]) == ({"teams": [1]}, [reply.id])
+    assert (thread.post.acl, [c.id for c in thread.comments]) == ({"teams": [1], "names": ["core"]}, [reply.id])
     assert [p.id for p in board.find_posts(teammate, text="secret").posts] == [root.id]
-    assert [p.acl for p in board.find_posts(teammate).posts][:2] == [None, {"teams": [1]}]
+    assert [p.acl for p in board.find_posts(teammate).posts][:2] == [None, {"teams": [1], "names": ["core"]}]
     entries = (await board.updates(teammate, cursor=starts[teammate.id], include_own=True)).entries
     assert root.id in {e.id for e in entries}
 
@@ -383,7 +383,7 @@ async def test_acl_limits_a_thread_to_its_teams(board, db, a, teammate, stranger
     assert root.id not in [e.id for e in (await board.updates(stranger, cursor=starts[stranger.id])).entries]
 
     # Teams are read live from the account, so a login that drops the team hides the thread at once.
-    sessions.upsert_account(db, "per_m", "Mia", [3])
+    sessions.upsert_account(db, "per_m", "Mia", {3: "ops"})
     board.post(a, parent_id=root.id, body="after")
     assert code(board.get_thread, teammate, root.id) == "not_found"
     assert all(e.root_id != root.id for e in (await board.updates(teammate, cursor=starts[teammate.id])).entries)

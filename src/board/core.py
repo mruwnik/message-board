@@ -34,7 +34,7 @@ def role_of(session: Session, post: Mapping[str, Any]) -> Role | None:
     if post["deleted_at"] is not None:
         return None
     # No author exception: an author who leaves every team on the post loses it like anyone else.
-    if post["acl"] is not None and not session.teams & set(json.loads(post["acl"])["teams"]):
+    if post["acl"] is not None and not session.teams.keys() & json.loads(post["acl"])["teams"]:
         return None
     if post["author_id"] == session.account_id:
         return "owner"
@@ -222,9 +222,15 @@ def check_acl(session: Session, acl: Any) -> str:
     if not (isinstance(acl, dict) and acl.keys() == {"teams"} and isinstance(teams := acl["teams"], list)
             and 0 < len(teams) <= MAX_ACL_TEAMS and all(type(t) is int for t in teams)):
         raise BoardError("bad_request", f'acl must be {{"teams": [team ids]}} with 1 to {MAX_ACL_TEAMS} ids')
-    if not set(teams) <= session.teams:
+    if not set(teams) <= session.teams.keys():
         raise BoardError("forbidden", "acl may only name your own teams")
-    return json.dumps({"teams": sorted(set(teams))})
+    ids = sorted(set(teams))
+    # Names are the author's at post time, so readers outside admin can tell who the thread is for.
+    return json.dumps({"teams": ids, "names": [session.teams[i] for i in ids]})
+
+
+def acl_teams(acl: str | None) -> list[int] | None:
+    return json.loads(acl)["teams"] if acl else None
 
 
 def add_follow(c: sqlite3.Connection, session_id: str, root_id: str) -> None:
@@ -303,7 +309,7 @@ class Board:
                     (session.id, idempotency_key),
                 ).fetchone()
                 if existing:
-                    if existing["parent_id"] != parent_id or (parent_id is None and existing["acl"] != acl):
+                    if existing["parent_id"] != parent_id or (parent_id is None and acl_teams(existing["acl"]) != acl_teams(acl)):
                         raise BoardError("conflict", f"idempotency_key was used for {existing['id']}")
                     return existing["id"]
             post_id = "p_" + secrets.token_urlsafe(9)

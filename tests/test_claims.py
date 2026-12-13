@@ -48,14 +48,14 @@ def b(keys):
 
 @pytest.fixture
 def stranger(db):
-    acc = sessions.upsert_account(db, "per_s", "Sam", [])
+    acc = sessions.upsert_account(db, "per_s", "Sam", {})
     return sessions.create_key(db, acc.id, "sam")[0]
 
 
 @pytest.fixture
 def other(db):
     """A second non-editor of the stranger's posts, on its own account."""
-    acc = sessions.upsert_account(db, "per_o", "Olga", [])
+    acc = sessions.upsert_account(db, "per_o", "Olga", {})
     return sessions.create_key(db, acc.id, "olga")[0]
 
 
@@ -255,8 +255,8 @@ async def test_followers_hear_claims_and_status_not_their_own(board, db, clock, 
 async def test_claim_tools_over_http(tmp_path):
     app = create_app(Config(db_path=str(tmp_path / "board.db"), admin_url="http://127.0.0.1:1"))
     db = app.state.board.db
-    account = sessions.upsert_account(db, "per_a", "Alice", [1])
-    other = sessions.upsert_account(db, "per_b", "Bob", [1])
+    account = sessions.upsert_account(db, "per_a", "Alice", {1: "core"})
+    other = sessions.upsert_account(db, "per_b", "Bob", {1: "core"})
     _, token_a = sessions.create_key(db, account.id, "agent-a")
     _, token_b = sessions.create_key(db, other.id, "agent-b")
     async with serve(app) as url:

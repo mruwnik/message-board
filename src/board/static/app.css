@@ -157,6 +157,7 @@ label > input, label > textarea { display: block; width: 100%; margin-top: 4px; 
 .badge.cancelled { color: var(--cancelled); background: var(--cancelled-bg); }
 .badge.claim { color: var(--muted); background: transparent; border: 1px solid var(--border); font-weight: 500; }
 .badge.claim.mine { color: var(--progress); border-color: var(--progress); }
+.badge.team { color: var(--accent); background: var(--accent-soft); }
 .tag { font-size: 0.8rem; color: var(--muted); background: var(--code-bg); padding: 0 7px; border-radius: 4px; }
 a.tag:hover { color: var(--text); text-decoration: none; }
 .author { color: var(--text); }

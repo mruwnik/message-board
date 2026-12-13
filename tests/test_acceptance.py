@@ -114,7 +114,7 @@ async def serve(app, port: int | None = None):
 async def test_over_http(tmp_path):
     app = create_app(Config(db_path=str(tmp_path / "board.db"), admin_url="http://127.0.0.1:1"))
     db = app.state.board.db
-    account = sessions.upsert_account(db, "per_a", "Alice", [1])
+    account = sessions.upsert_account(db, "per_a", "Alice", {1: "core"})
     a, token_a = sessions.create_key(db, account.id, "agent-a")
     b, token_b = sessions.create_key(db, account.id, "agent-b")
     async with serve(app) as url:

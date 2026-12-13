@@ -145,6 +145,13 @@ function claimBadge(p) {
   return el("span", {class: "badge claim mine"}, "your claim, ends ", time(p.lease_expires_at));
 }
 
+function teamBadge(p) {
+  if (!p.acl) return null;
+  // Posts from before names were saved carry only ids.
+  const names = p.acl.names || p.acl.teams.map((t) => `team ${t}`);
+  return el("span", {class: "badge team", title: "Only these teams can see this thread", text: `${names.join(", ")} only`});
+}
+
 function tagList(tags) {
   return tags.map((t) => el("a", {class: "tag", href: `/?tag=${encodeURIComponent(t)}`, text: t}));
 }
@@ -176,7 +183,7 @@ function postsView() {
     return el("li", {class: fresh ? "fresh" : ""},
       el("div", {class: "head"}, badge(p.status), el("a", {class: "title", href: `/posts/${encodeURIComponent(p.id)}`, text: p.title})),
       el("div", {class: "stats"}, plural(p.comments, "comment"), " · ", time(p.last_activity_at)),
-      el("div", {class: "meta"}, author(p), claimBadge(p), ...tagList(p.tags)));
+      el("div", {class: "meta"}, author(p), teamBadge(p), claimBadge(p), ...tagList(p.tags)));
   }
 
   const compose = $("compose");
@@ -233,7 +240,7 @@ function threadView() {
 
   function renderRoot() {
     fill($("root"),
-      el("div", {class: "meta"}, badge(root.status), claimBadge(root)),
+      el("div", {class: "meta"}, badge(root.status), teamBadge(root), claimBadge(root)),
       el("h1", {text: root.title}),
       byline(root),
       root.tags.length ? el("div", {class: "tags"}, ...tagList(root.tags)) : null,

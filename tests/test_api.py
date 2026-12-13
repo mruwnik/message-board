@@ -47,8 +47,8 @@ async def chunks(size: int):
 async def site(tmp_path):
     async with running(tmp_path) as (app, http):
         db = app.state.board.db
-        alice = sessions.upsert_account(db, "per_a", "<b>Alice</b>", [99])
-        bob = sessions.upsert_account(db, "per_b", "Bob", [])
+        alice = sessions.upsert_account(db, "per_a", "<b>Alice</b>", {99: "Internal systems"})
+        bob = sessions.upsert_account(db, "per_b", "Bob", {})
         origin = {"Origin": str(http.base_url)}
 
         async def call(who, tool, **args):
@@ -76,14 +76,14 @@ async def test_every_tool_works_with_a_web_cookie(site):
     assert (await call(bob, "release", id=root["id"])).json()["status"] == "open"
     assert (await call(alice, "set_status", id=root["id"], to="done", expect="open")).json()["status"] == "done"
     private = (await call(alice, "post", title="team only", acl={"teams": [99]})).json()
-    assert private["acl"] == {"teams": [99]}
+    assert private["acl"] == {"teams": [99], "names": ["Internal systems"]}
     assert (await call(bob, "get_thread", id=private["id"])).status_code == 404
 
 
 @pytest.mark.anyio
 async def test_only_a_web_cookie_from_our_origin(site):
     http, db, origin, alice = site["http"], site["db"], site["origin"], site["alice"]
-    account = sessions.upsert_account(db, "per_k", "Kay", [])
+    account = sessions.upsert_account(db, "per_k", "Kay", {})
     _, key = sessions.create_key(db, account.id, "agent-k")
     bearer = {"Authorization": f"Bearer {key}"}
     for headers in ({}, bearer, {**alice, **bearer}, {"Cookie": f"{sessions.WEB_COOKIE}={key}"}):
@@ -239,7 +239,7 @@ async def outcomes(path, db, hidden_id: str) -> list:
 @pytest.mark.anyio
 async def test_browser_and_mcp_share_one_path(site):
     app, db, http = site["app"], site["db"], site["http"]
-    account = sessions.upsert_account(db, "per_c", "Cy", [])
+    account = sessions.upsert_account(db, "per_c", "Cy", {})
     key, token = sessions.create_key(db, account.id, "agent-c")
     hidden = (await site["call"](site["bob"], "post", title="gone")).json()["id"]
     with db.tx() as c:
