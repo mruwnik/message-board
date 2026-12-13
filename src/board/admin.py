@@ -132,8 +132,8 @@ async def revoke(request: Request) -> JSONResponse:
     who, target = admin(request), request.path_params["id"]
     with db(request).tx() as c:
         find(c, "sessions", target)
-        sessions.revoke_in(db(request), target)
-        log(c, who, "revoke", target)
+        ended = sessions.revoke_in(db(request), target)
+        log(c, who, "revoke", target, {"revoked": ended})
     return JSONResponse({"session": list_sessions(request, id=target)[0]})
 
 

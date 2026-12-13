@@ -1,5 +1,6 @@
 """Worker child sessions: one agent key mints a session per named worker."""
 
+import json
 from datetime import timedelta
 
 import pytest
@@ -134,6 +135,9 @@ async def test_ending_the_parent_ends_its_children(env, how):
     assert env.revoked(child.id) is not None
     assert await mcp_status(env, token) == 401
     assert env.db.conn.execute("SELECT claim_session_id FROM posts WHERE id = ?", (root.id,)).fetchone()[0] is None
+    if how != "keys":
+        (detail,) = env.db.conn.execute("SELECT detail FROM admin_log ORDER BY id DESC LIMIT 1").fetchone()
+        assert child.id in json.loads(detail)["revoked"]
 
 
 @pytest.mark.anyio

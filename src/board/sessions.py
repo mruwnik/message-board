@@ -200,16 +200,18 @@ def revoke(db: Database, session_id: str) -> None:
         revoke_in(db, session_id)
 
 
-def revoke_in(db: Database, session_id: str) -> None:
-    """revoke inside the caller's transaction, so admin actions can revoke many sessions and log in one commit."""
+def revoke_in(db: Database, session_id: str) -> list[str]:
+    """revoke inside the caller's transaction, so admin actions can revoke many sessions and log in one commit.
+    Returns the descendants it ended."""
     c = db.conn
     db.wake_on_commit()
     at = ts(now())
     c.execute("UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", (at, session_id))
+    ended = []
     for (child,) in c.execute(
         "SELECT id FROM sessions WHERE parent_id = ? AND revoked_at IS NULL", (session_id,)
     ).fetchall():
-        revoke_in(db, child)
+        ended += [child, *revoke_in(db, child)]
     # Mirrors Board.release; core imports this module, so it cannot call it.
     c.execute(
         """INSERT INTO events (kind, post_id, root_id, at, status_from, status_to, claim_session_id)
@@ -224,3 +226,4 @@ def revoke_in(db: Database, session_id: str) -> None:
            WHERE claim_session_id = ?""",
         (session_id,),
     )
+    return ended
