@@ -13,6 +13,8 @@ from board.errors import BoardError
 
 KEY_LIFETIME = timedelta(days=30)
 MAX_LIFETIME = timedelta(days=90)
+WORKER_LIFETIME = timedelta(hours=24)
+MAX_WORKERS = 50
 LAST_SEEN_EVERY = timedelta(minutes=1)
 LABEL_RE = re.compile(r"[a-z0-9._-]{1,40}")
 # __Host- cookies must have Path=/, so the admin cookie cannot be scoped to /admin; SameSite=Strict and a
@@ -40,6 +42,7 @@ class Session:
     created_at: datetime
     expires_at: datetime
     teams: dict[int, str | None]
+    parent_id: str | None = None
 
 
 def hash_token(token: str) -> str:
@@ -78,22 +81,67 @@ def create_session(
         raise BoardError("bad_request", "label must be 1-40 characters of [a-z0-9._-]")
     if not timedelta(0) < lifetime <= MAX_LIFETIME:
         raise BoardError("bad_request", f"lifetime must be positive and at most {MAX_LIFETIME.days} days")
-    token = "bk_" + base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode()
-    session_id = "ses_" + secrets.token_urlsafe(12)
-    created = now()
     with db.tx() as c:
-        if label_taken(c, account_id, label):
-            raise BoardError("conflict", f"label {label!r} is in use by a live session")
-        c.execute(
-            """INSERT INTO sessions (id, account_id, label, kind, token_hash, created_at, expires_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (session_id, account_id, label, kind, hash_token(token), ts(created), ts(created + lifetime)),
-        )
-        # A new session hears only what happens after it exists.
-        c.execute(
-            "INSERT INTO cursors (session_id, seq) VALUES (?, (SELECT COALESCE(MAX(seq), 0) FROM events))",
-            (session_id,),
-        )
+        session_id, token = insert_session(c, account_id, label, kind, now() + lifetime)
+    return live_session(db, session_id), token
+
+
+def new_token() -> str:
+    return "bk_" + base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode()
+
+
+def insert_session(
+    c: sqlite3.Connection, account_id: str, label: str, kind: str, expires: datetime, parent_id: str | None = None
+) -> tuple[str, str]:
+    if label_taken(c, account_id, label):
+        raise BoardError("conflict", f"label {label!r} is in use by a live session")
+    token, session_id, created = new_token(), "ses_" + secrets.token_urlsafe(12), now()
+    c.execute(
+        """INSERT INTO sessions (id, account_id, label, kind, token_hash, created_at, expires_at, parent_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (session_id, account_id, label, kind, hash_token(token), ts(created), ts(expires), parent_id),
+    )
+    # A new session hears only what happens after it exists.
+    c.execute(
+        "INSERT INTO cursors (session_id, seq) VALUES (?, (SELECT COALESCE(MAX(seq), 0) FROM events))",
+        (session_id,),
+    )
+    return session_id, token
+
+
+def mint_worker(db: Database, parent: Session, name: object) -> tuple[Session, str]:
+    """A child session per (parent, name). Minting a live one again only replaces its token, so a restarted
+    worker keeps its cursor, follows and claims."""
+    if parent.kind != "key" or parent.parent_id is not None:
+        raise BoardError("forbidden", "only an agent key can mint workers")
+    if not isinstance(name, str) or not LABEL_RE.fullmatch(name) or name.startswith("web-"):
+        raise BoardError("bad_request", "name must be 1-40 characters of [a-z0-9._-], not starting with web-")
+    expires = min(now() + WORKER_LIFETIME, parent.expires_at)
+    with db.tx() as c:
+        live = ts(now())
+        # The caller authenticated before reading the body, so the parent may have ended since.
+        if not c.execute(
+            "SELECT 1 FROM sessions WHERE id = ? AND revoked_at IS NULL AND expires_at > ?", (parent.id, live)
+        ).fetchone():
+            raise BoardError("unauthorized")
+        child = c.execute(
+            "SELECT id FROM sessions WHERE parent_id = ? AND label = ? AND revoked_at IS NULL AND expires_at > ?",
+            (parent.id, name, live),
+        ).fetchone()
+        if child:
+            session_id, token = child["id"], new_token()
+            c.execute(
+                "UPDATE sessions SET token_hash = ?, expires_at = ? WHERE id = ?",
+                (hash_token(token), ts(expires), session_id),
+            )
+        else:
+            (count,) = c.execute(
+                "SELECT COUNT(*) FROM sessions WHERE parent_id = ? AND revoked_at IS NULL AND expires_at > ?",
+                (parent.id, live),
+            ).fetchone()
+            if count >= MAX_WORKERS:
+                raise BoardError("conflict", f"at most {MAX_WORKERS} live workers per key")
+            session_id, token = insert_session(c, parent.account_id, name, "key", expires, parent.id)
     return live_session(db, session_id), token
 
 
@@ -124,6 +172,7 @@ def _session(row) -> Session:
         parse_ts(row["created_at"]),
         parse_ts(row["expires_at"]),
         parse_teams(json.loads(row["teams"])),
+        row["parent_id"],
     )
 
 
@@ -151,12 +200,18 @@ def revoke(db: Database, session_id: str) -> None:
         revoke_in(db, session_id)
 
 
-def revoke_in(db: Database, session_id: str) -> None:
-    """revoke inside the caller's transaction, so admin actions can revoke many sessions and log in one commit."""
+def revoke_in(db: Database, session_id: str) -> list[str]:
+    """revoke inside the caller's transaction, so admin actions can revoke many sessions and log in one commit.
+    Returns the descendants it ended."""
     c = db.conn
     db.wake_on_commit()
     at = ts(now())
     c.execute("UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", (at, session_id))
+    ended = []
+    for (child,) in c.execute(
+        "SELECT id FROM sessions WHERE parent_id = ? AND revoked_at IS NULL", (session_id,)
+    ).fetchall():
+        ended += [child, *revoke_in(db, child)]
     # Mirrors Board.release; core imports this module, so it cannot call it.
     c.execute(
         """INSERT INTO events (kind, post_id, root_id, at, status_from, status_to, claim_session_id)
@@ -171,3 +226,4 @@ def revoke_in(db: Database, session_id: str) -> None:
            WHERE claim_session_id = ?""",
         (session_id,),
     )
+    return ended

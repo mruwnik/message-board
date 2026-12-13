@@ -309,7 +309,7 @@ APP_CSS = (STATIC / "app.css").read_text()
 
 
 def key_json(row) -> dict:
-    return {k: row[k] for k in ("id", "label", "created_at", "expires_at", "last_seen_at")}
+    return {k: row[k] for k in ("id", "label", "created_at", "expires_at", "last_seen_at", "parent_id")}
 
 
 def app_page(request: Request, view: str, body: str, **data: str) -> Response:
@@ -409,6 +409,39 @@ async def revoke_key(request: Request) -> JSONResponse:
     return JSONResponse({"revoked": key_id})
 
 
+def bearer_session(request: Request) -> sessions.Session:
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        raise BoardError("unauthorized")
+    return sessions.authenticate(request.app.state.board.db, token)
+
+
+# Not write=True: the worker endpoints take only a bearer token, which a browser never sends on its own, so there
+# is no cross-site request to refuse, and agents send no Origin.
+@endpoint(write=False)
+async def mint_worker(request: Request) -> JSONResponse:
+    parent = bearer_session(request)
+    try:
+        body = json.loads(await read_capped(request))
+    except (ValueError, ClientDisconnect):
+        body = None
+    name = body.get("name") if isinstance(body, dict) else None
+    child, token = sessions.mint_worker(request.app.state.board.db, parent, name)
+    return JSONResponse(
+        {"token": token, "session_id": child.id, "label": child.label, "expires_at": ts(child.expires_at)},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@endpoint(write=False)
+async def revoke_worker(request: Request) -> JSONResponse:
+    session = bearer_session(request)
+    if session.parent_id is None:
+        raise BoardError("forbidden", "only a worker can revoke itself here")
+    sessions.revoke(request.app.state.board.db, session.id)
+    return JSONResponse({})
+
+
 class RegistrationRefused(Exception):
     """Admin answered /register with an OAuth error, e.g. a callback missing from its redirect allowlist."""
 
@@ -506,4 +539,6 @@ def routes(admin: Admin) -> list[Route]:
         Route("/api/keys", list_keys, methods=["GET"]),
         Route("/api/keys", create_key, methods=["POST"]),
         Route("/api/keys/{id}/revoke", revoke_key, methods=["POST"]),
+        Route("/api/workers", mint_worker, methods=["POST"]),
+        Route("/api/workers/self/revoke", revoke_worker, methods=["POST"]),
     ]

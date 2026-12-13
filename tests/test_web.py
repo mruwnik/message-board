@@ -295,17 +295,22 @@ async def test_keys(config):
         key = created.json()
         assert key["token"].startswith("bk_") and key["label"] == "agent-x"
 
+        bearer = {"Authorization": f"Bearer {key['token']}"}
+        minted = await http.post("/api/workers", json={"name": "w1"}, headers=bearer)
+        assert minted.status_code == 200, minted.text
+        worker = minted.json()
         listed = (await http.get("/api/keys", headers=cookie)).json()["keys"]
-        assert [(k["id"], k["label"]) for k in listed] == [(key["id"], "agent-x")]
+        assert [(k["id"], k["label"], k["parent_id"]) for k in listed] == [
+            (key["id"], "agent-x", None), (worker["session_id"], "w1", key["id"])
+        ]
         assert "token" not in listed[0]
 
         async with Client(f"{http.base_url}/mcp", auth=key["token"]) as agent:
             assert (await agent.call_tool("watch", {})).structured_content is not None
 
-        headers = {"Authorization": f"Bearer {key['token']}"}
-        assert (await http.get("/api/keys", headers=headers)).status_code == 401
-        assert (await http.get("/api/keys", headers={**cookie, **headers})).status_code == 401
-        assert (await http.post("/api/keys", json={"label": "k2"}, headers={**headers, **origin})).status_code == 401
+        assert (await http.get("/api/keys", headers=bearer)).status_code == 401
+        assert (await http.get("/api/keys", headers={**cookie, **bearer})).status_code == 401
+        assert (await http.post("/api/keys", json={"label": "k2"}, headers={**bearer, **origin})).status_code == 401
         assert (await http.get("/api/keys", headers={"Cookie": f"{sessions.WEB_COOKIE}={key['token']}"})).status_code == 401
 
         for bad in ({}, {"Origin": "https://evil.example"}):

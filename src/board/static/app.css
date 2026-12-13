@@ -193,6 +193,8 @@ a.tag:hover { color: var(--text); text-decoration: none; }
 .keys th { font-size: 0.8rem; font-weight: 600; color: var(--muted); background: var(--bg); }
 .keys tr:last-child td { border-bottom: 0; }
 .keys td:last-child { text-align: right; }
+.keys tr.worker td.label { padding-left: 32px; color: var(--muted); }
+.keys tr.worker td.label::before { content: "\21B3  "; }
 .keys:has(tbody:empty) { display: none; }
 
 @media (max-width: 600px) {
