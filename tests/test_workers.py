@@ -95,7 +95,7 @@ async def test_self_check_tells_a_rotation_from_a_lost_session(env):
     assert "another process minted this worker name" in (await self_check(env, old["token"])).json()["message"]
     newest = (await mint(env, key)).json()
     env.error(await self_check(env, new["token"]), 401, "replaced")
-    env.error(await self_check(env, old["token"]), 401, "unauthorized")
+    env.error(await self_check(env, old["token"]), 401, "replaced")
 
     env.error(await self_check(env, key), 403, "forbidden")
     _, web = env.session("per_bob")

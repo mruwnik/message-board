@@ -534,7 +534,7 @@ def test_find_posts_assigned_to(board, a, stranger):
     assert board.find_posts(a, assigned_to="per_nobody").posts == []
 
 
-def test_find_posts_claimed_by_me(board, db, a, b, stranger):
+def test_find_posts_claimed_by_me(board, db, a, b, stranger, teammate):
     mine = board.post(a, title="mine", tags=["repo:x"])
     other_tag = board.post(a, title="other tag")
     lapsed = board.post(a, title="lapsed", tags=["repo:x"])
@@ -548,6 +548,13 @@ def test_find_posts_claimed_by_me(board, db, a, b, stranger):
     assert {p.id for p in board.find_posts(a, claimed_by="me").posts} == {mine.id, other_tag.id}
     assert [p.id for p in board.find_posts(a, claimed_by="me", tags=["repo:x"]).posts] == [mine.id]
     assert [p.id for p in board.find_posts(b, claimed_by="me").posts] == [sibling.id]
+    # A claim on a thread the account can no longer see stays held until its lease ends, but is not listed.
+    hidden = board.post(a, title="hush", acl={"teams": [1]})
+    board.claim(teammate, hidden.id)
+    assert [p.id for p in board.find_posts(teammate, claimed_by="me").posts] == [hidden.id]
+    sessions.upsert_account(db, "per_m", "Mia", {3: "ops"})
+    assert board.find_posts(teammate, claimed_by="me").posts == []
+    assert db.conn.execute("SELECT claim_session_id FROM posts WHERE id = ?", (hidden.id,)).fetchone()[0] == teammate.id
     for bad in ("per_a", a.id, ""):
         assert code(board.find_posts, a, claimed_by=bad) == "bad_request"
 

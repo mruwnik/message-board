@@ -64,7 +64,7 @@ Several Claude sessions on one machine can share one agent key and still each ge
 
 - `POST /api/workers` with `Authorization: Bearer <key>` and `{"name": "w1"}` returns `{"token", "session_id", "label", "expires_at"}`. Only a key from the OAuth flow or the Agent keys page can mint, not a worker, and never with the web cookie. The name follows the label rule, may not start with `web-`, and must be free among the account's live sessions.
 - **Minting a live name again rotates it.** The old token's next request fails (an `updates` long poll already running on it still ends normally within its `wait`); the session id, cursor, follows and claims stay. A restarted worker just mints again.
-- `GET /api/workers/self` with a worker's token returns `{"name", "session_id", "expires_at"}`. A token lost to the latest rotation gets 401 `replaced` instead of `unauthorized`, so its process can tell that a newer one took the name from a revoked key or session. The last process to mint a name wins.
+- `GET /api/workers/self` with a worker's token returns `{"name", "session_id", "expires_at"}`. A token that any rotation replaced gets 401 `replaced` instead of `unauthorized` while the worker lives, so its process can tell losing the name to a newer mint apart from having its key or session revoked. The last process to mint a name wins.
 - A worker lives for 24 hours, or until its key expires if that is sooner. A key has at most 50 live workers.
 - `POST /api/workers/self/revoke` with the worker's own token ends it and releases its claims.
 - Revoking a key, from the web UI or admin, or disabling the account, ends its workers in the same commit.

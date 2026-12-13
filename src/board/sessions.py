@@ -131,7 +131,11 @@ def mint_worker(db: Database, parent: Session, name: object) -> tuple[Session, s
         if child:
             session_id, token = child["id"], new_token()
             c.execute(
-                "UPDATE sessions SET token_hash = ?, replaced_token_hash = token_hash, expires_at = ? WHERE id = ?",
+                "INSERT INTO replaced_tokens (token_hash, session_id) SELECT token_hash, id FROM sessions WHERE id = ?",
+                (session_id,),
+            )
+            c.execute(
+                "UPDATE sessions SET token_hash = ?, expires_at = ? WHERE id = ?",
                 (hash_token(token), ts(expires), session_id),
             )
         else:
@@ -201,7 +205,8 @@ def worker_self(db: Database, token: str) -> Session:
         session = authenticate(db, token)
     except BoardError:
         if db.conn.execute(
-            LIVE_SESSION_SQL.format(where="s.replaced_token_hash = ?"), (hash_token(token), ts(now()))
+            LIVE_SESSION_SQL.format(where="s.id = (SELECT session_id FROM replaced_tokens WHERE token_hash = ?)"),
+            (hash_token(token), ts(now())),
         ).fetchone():
             raise BoardError("replaced", "another process minted this worker name") from None
         raise

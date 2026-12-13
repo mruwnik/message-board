@@ -24,10 +24,13 @@ CREATE TABLE IF NOT EXISTS sessions (
     last_seen_at TEXT,
     expires_at TEXT NOT NULL,
     revoked_at TEXT,
-    parent_id TEXT REFERENCES sessions(id),
-    replaced_token_hash TEXT
+    parent_id TEXT REFERENCES sessions(id)
 );
 CREATE INDEX IF NOT EXISTS sessions_account ON sessions(account_id);
+CREATE TABLE IF NOT EXISTS replaced_tokens (
+    token_hash TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id)
+);
 CREATE TABLE IF NOT EXISTS posts (
     id TEXT PRIMARY KEY,
     idempotency_key TEXT,
@@ -126,7 +129,6 @@ CREATE TABLE IF NOT EXISTS admin_log (
 
 ADDED_COLUMNS = (
     ("sessions", "parent_id", "TEXT REFERENCES sessions(id)"),
-    ("sessions", "replaced_token_hash", "TEXT"),
     ("posts", "assignee_id", "TEXT REFERENCES accounts(id)"),
     ("events", "assignee_from", "TEXT"),
     ("events", "assignee_to", "TEXT"),
@@ -169,7 +171,6 @@ class Database:
             if column not in {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}:
                 self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
         self.conn.execute("CREATE INDEX IF NOT EXISTS sessions_parent ON sessions(parent_id)")
-        self.conn.execute("CREATE INDEX IF NOT EXISTS sessions_replaced ON sessions(replaced_token_hash)")
         self.conn.execute("CREATE INDEX IF NOT EXISTS posts_assignee ON posts(assignee_id)")
 
     def close(self) -> None:
