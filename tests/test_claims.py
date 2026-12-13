@@ -275,3 +275,28 @@ async def test_claim_tools_over_http(tmp_path):
             assert e.value.code == "conflict"
             assert (await b.call("release", id=root["id"]))["lease_expires_at"] is None
             assert (await a.call("set_status", id=root["id"], to="done"))["status"] == "done"
+
+
+def test_assignment_and_claims(board, db, clock, a, b, stranger, other):
+    root = board.post(stranger, title="t")
+    board.assign(stranger, root.id, "per_a")
+    board.claim(a, root.id)
+    # Within the holder's account the claim stays.
+    board.assign(stranger, root.id, "per_a")
+    board.assign(b, root.id, None)
+    assert claim_row(db, root.id)[:2] == ("in_progress", a.id)
+    board.assign(stranger, root.id, "per_a")
+    board.assign(stranger, root.id, "per_o")
+    assert claim_row(db, root.id) == ("open", None, None)
+    assert events(db, root.id)[-2:] == [
+        ("assigned", None, None, None, stranger.id),
+        ("released", "in_progress", "open", a.id, stranger.id),
+    ]
+    board.claim(other, root.id)
+    board.release(other, root.id)
+    assert board.get_thread(a, root.id).post.assignee.id == "per_o"
+    board.claim(other, root.id)
+    clock.advance(hours=2)
+    board.sweep()
+    post = board.get_thread(a, root.id).post
+    assert (post.status, post.assignee.id) == ("open", "per_o")

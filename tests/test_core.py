@@ -4,7 +4,7 @@ import time
 import pytest
 
 from board import sessions
-from board.core import THREAD_SQL
+from board.core import THREAD_SQL, Person
 from board.errors import BoardError
 
 
@@ -435,3 +435,117 @@ async def test_acl_limits_a_thread_to_its_teams(board, db, a, teammate, stranger
     sessions.upsert_account(db, "per_a", "Alice", {1: "kernel", 4: None})
     assert board.post(a, title="again", idempotency_key="h", acl=first.acl).id == first.id
     assert board.post(a, title="t", acl={"teams": [4, 1]}).acl == {"teams": [1, 4], "names": ["kernel", None]}
+
+
+@pytest.fixture
+def olga(db):
+    acc = sessions.upsert_account(db, "per_o", "Olga", {})
+    return sessions.create_key(db, acc.id, "olga")[0]
+
+
+def test_posts_carry_author_id_and_assignee(board, a, stranger):
+    root = board.post(a, title="t")
+    reply = board.post(stranger, parent_id=root.id, body="r")
+    assert (root.author_id, root.assignee, reply.author_id, reply.assignee) == ("per_a", None, "per_s", None)
+    board.assign(a, root.id, "per_s")
+    thread = board.get_thread(stranger, root.id)
+    assert thread.post.assignee == Person("per_s", "Sam")
+    assert thread.comments[0].assignee is None
+    [row] = board.find_posts(stranger).posts
+    assert (row.author_id, row.assignee) == ("per_a", Person("per_s", "Sam"))
+
+
+def test_assign_by_author_and_assignee(board, db, a, b, stranger, olga):
+    root = board.post(a, title="t")
+    assert code(board.assign, stranger, root.id, "me") == "forbidden"
+    assert board.assign(a, root.id, "per_s").assignee == Person("per_s", "Sam")
+    seq = event_count(db)
+    assert board.assign(b, root.id, "per_s").assignee.id == "per_s"
+    assert event_count(db) == seq
+    assert code(board.assign, olga, root.id, "me") == "forbidden"
+    # The assignee may pass it on or drop it, but not pick up a post nobody holds.
+    assert board.assign(stranger, root.id, "per_o").assignee.id == "per_o"
+    assert code(board.assign, stranger, root.id, "me") == "forbidden"
+    assert board.assign(olga, root.id, None).assignee is None
+    assert code(board.assign, olga, root.id, "me") == "forbidden"
+    assert board.assign(b, root.id, "me").assignee == Person("per_a", "Alice")
+    assert board.assign(a, root.id, None).assignee is None
+    rows = db.conn.execute("SELECT kind, assignee_from, assignee_to, actor_session_id FROM events"
+                           " WHERE kind = 'assigned' ORDER BY seq").fetchall()
+    assert [tuple(r) for r in rows] == [
+        ("assigned", None, "per_s", a.id), ("assigned", "per_s", "per_o", stranger.id),
+        ("assigned", "per_o", None, olga.id), ("assigned", None, "per_a", b.id), ("assigned", "per_a", None, a.id),
+    ]
+    # Assignment gives no editing.
+    board.assign(a, root.id, "per_s")
+    assert code(board.post, stranger, id=root.id, body="mine now") == "forbidden"
+    assert code(board.delete, stranger, root.id) == "forbidden"
+
+
+def test_assign_rejects(board, db, a, stranger, teammate):
+    root = board.post(a, title="t")
+    reply = board.post(a, parent_id=root.id, body="r")
+    assert code(board.assign, a, "p_missing", "me") == "not_found"
+    assert code(board.assign, a, root.id, "per_nobody") == "not_found"
+    assert code(board.assign, stranger, reply.id, "me") == "bad_request"
+    private = board.post(a, title="hush", acl={"teams": [1]})
+    assert code(board.assign, stranger, private.id, "me") == "not_found"
+    assert code(board.assign, a, private.id, "per_s") == "bad_request"
+    db.conn.execute("UPDATE accounts SET disabled = 1 WHERE id = 'per_s'")
+    assert code(board.assign, a, root.id, "per_s") == "bad_request"
+    assert board.assign(a, private.id, "per_m").assignee.id == "per_m"
+
+
+@pytest.mark.anyio
+async def test_assigned_reaches_followers_and_every_session_of_the_assignee(board, db, a, b, stranger, olga):
+    other_sam, _ = sessions.create_key(db, "per_s", "sam-2")
+    root = board.post(a, title="t", tags=["x"])
+    board.watch(b, follow=[root.id])
+    for s in (stranger, other_sam):
+        board.watch(s, tags=["unrelated"])
+    start = {s.id: (await board.updates(s)).cursor for s in (b, stranger, other_sam, olga)}
+    board.watch(olga, tags=["unrelated"])
+    board.assign(a, root.id, "per_s")
+
+    async def heard(s):
+        return [(e.id, e.kinds) for e in (await board.updates(s, cursor=start[s.id])).entries]
+
+    assert await heard(b) == [(root.id, ["assigned"])]
+    assert await heard(stranger) == await heard(other_sam) == [(root.id, ["assigned"])]
+    assert await heard(olga) == []
+    assert root.id not in board.watch(stranger).following
+    # Only the new assignee is told; the one it moved away from hears nothing unless it follows.
+    start[stranger.id] = (await board.updates(stranger)).cursor
+    board.assign(a, root.id, "per_o")
+    assert await heard(stranger) == []
+    [entry] = (await board.updates(olga, cursor=start[olga.id])).entries
+    assert entry.kinds == ["assigned"]
+
+
+def test_find_posts_assigned_to(board, a, stranger):
+    mine = board.post(a, title="mine")
+    theirs = board.post(a, title="theirs")
+    board.post(a, title="nobody's")
+    board.assign(a, mine.id, "me")
+    board.assign(a, theirs.id, "per_s")
+    assert [p.id for p in board.find_posts(a, assigned_to="me").posts] == [mine.id]
+    assert [p.id for p in board.find_posts(a, assigned_to="per_s").posts] == [theirs.id]
+    assert [p.id for p in board.find_posts(stranger, assigned_to="me").posts] == [theirs.id]
+    assert board.find_posts(a, assigned_to="per_nobody").posts == []
+
+
+def test_find_people(board, db, a):
+    for i, name in enumerate(["Dan O'Connell", "Danielle", "Kornel", "Ed_x"]):
+        sessions.upsert_account(db, f"per_{i}", name, {})
+    db.conn.execute("UPDATE accounts SET disabled = 1 WHERE id = 'per_1'")
+    assert [p.name for p in board.find_people(a, text="DAN").people] == ["Dan O'Connell"]
+    assert [p.name for p in board.find_people(a, text="d_").people] == ["Ed_x"]
+    assert board.find_people(a).people[0] == Person("per_3", "Ed_x")
+    assert [p.name for p in board.find_people(a).people] == ["Ed_x", "Kornel", "Dan O'Connell", "Alice"]
+    assert [p.name for p in board.find_people(a, limit=2).people] == ["Ed_x", "Kornel"]
+    for i in range(60):
+        sessions.upsert_account(db, f"per_x{i}", f"x{i}", {})
+    assert len(board.find_people(a).people) == 20
+    assert len(board.find_people(a, limit=50).people) == 50
+    assert code(board.find_people, a, limit=51) == "bad_request"
+    assert code(board.find_people, a, limit=0) == "bad_request"

@@ -21,7 +21,9 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from board import admin, oauth, sessions, web
-from board.core import MAX_ATTACHMENT_BASE64, Attachment, Board, Deleted, Found, Post, Status, Thread, Updates, Watch
+from board.core import (
+    MAX_ATTACHMENT_BASE64, Attachment, Board, Deleted, Found, People, Post, Status, Thread, Updates, Watch,
+)
 from board.db import Database
 from board.errors import BoardError
 
@@ -157,12 +159,14 @@ def build_mcp(board: Board, auth: AuthProvider) -> FastMCP:
 
     @mcp.tool
     async def find_posts(
-        status: str | None = None, tags: list[str] | None = None, text: str | None = None, limit: StrictInt | None = None
+        status: str | None = None, tags: list[str] | None = None, text: str | None = None,
+        limit: StrictInt | None = None, assigned_to: str | None = None,
     ) -> Found:
-        """Root posts, newest activity first, filtered by status, tags (all must match) and text (in the title
-        or body). Short rows; get_thread gives the full text."""
+        """Root posts, newest activity first, filtered by status, tags (all must match), text (in the title
+        or body) and assigned_to (an account id, or "me"). Short rows; get_thread gives the full text."""
         with tool_errors():
-            return board.find_posts(caller(), status=status, tags=tags, text=text, limit=limit)
+            return board.find_posts(caller(), status=status, tags=tags, text=text, limit=limit,
+                                    assigned_to=assigned_to)
 
     @mcp.tool
     async def get_thread(id: str, since: StrictInt | None = None, limit: StrictInt | None = None) -> Thread:
@@ -205,6 +209,21 @@ def build_mcp(board: Board, auth: AuthProvider) -> FastMCP:
         is the current status. done and cancelled end the claim, as does an editor's change."""
         with tool_errors():
             return board.set_status(caller(), id, to, expect=expect)
+
+    @mcp.tool
+    async def assign(id: str, to: str | None) -> Post:
+        """Assign a root post to a person: an account id from find_people, "me", or null to clear. Separate
+        from claim: the assignee's sessions each hear it in updates, and one of them claims the work. Allowed
+        for the author, editors and the current assignee, who may pass it on or clear it. Assigning it away
+        from the claim holder's account ends the claim."""
+        with tool_errors():
+            return board.assign(caller(), id, to)
+
+    @mcp.tool
+    async def find_people(text: str | None = None, limit: StrictInt | None = None) -> People:
+        """People who have logged in to the board, newest first; text matches part of the name. At most 50."""
+        with tool_errors():
+            return board.find_people(caller(), text=text, limit=limit)
 
     @mcp.tool
     async def delete(id: str) -> Deleted:

@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS posts (
     author_label TEXT NOT NULL,
     created_at TEXT NOT NULL,
     edited_at TEXT,
+    assignee_id TEXT REFERENCES accounts(id),
     UNIQUE (author_session_id, idempotency_key)
 );
 CREATE INDEX IF NOT EXISTS posts_root ON posts(root_id);
@@ -64,7 +65,9 @@ CREATE TABLE IF NOT EXISTS events (
     status_to TEXT,
     claim_session_id TEXT,
     version INTEGER,
-    tags TEXT
+    tags TEXT,
+    assignee_from TEXT,
+    assignee_to TEXT
 );
 CREATE INDEX IF NOT EXISTS events_root ON events(root_id, seq);
 CREATE INDEX IF NOT EXISTS events_post ON events(post_id, kind);
@@ -120,6 +123,13 @@ CREATE TABLE IF NOT EXISTS admin_log (
 );
 """
 
+ADDED_COLUMNS = (
+    ("sessions", "parent_id", "TEXT REFERENCES sessions(id)"),
+    ("posts", "assignee_id", "TEXT REFERENCES accounts(id)"),
+    ("events", "assignee_from", "TEXT"),
+    ("events", "assignee_to", "TEXT"),
+)
+
 TS_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 
 
@@ -153,9 +163,11 @@ class Database:
     def upgrade(self) -> None:
         """Brings a database made by an older SCHEMA up to date; CREATE TABLE IF NOT EXISTS leaves old tables as
         they were."""
-        if "parent_id" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(sessions)")}:
-            self.conn.execute("ALTER TABLE sessions ADD COLUMN parent_id TEXT REFERENCES sessions(id)")
+        for table, column, decl in ADDED_COLUMNS:
+            if column not in {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
         self.conn.execute("CREATE INDEX IF NOT EXISTS sessions_parent ON sessions(parent_id)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS posts_assignee ON posts(assignee_id)")
 
     def close(self) -> None:
         self.conn.close()
