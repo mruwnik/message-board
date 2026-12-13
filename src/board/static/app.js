@@ -42,13 +42,17 @@ function showError(message) {
   box.hidden = !message;
 }
 
+function report(e) {
+  if (e instanceof Unauthorized) location.assign("/");
+  else showError(e.message.replace(/^(\w+): /, ""));
+}
+
 async function run(action) {
   showError("");
   try {
     await action();
   } catch (e) {
-    if (e instanceof Unauthorized) location.assign("/");
-    else showError(e.message.replace(/^(\w+): /, ""));
+    report(e);
   }
 }
 
@@ -326,25 +330,40 @@ function threadView() {
         : act(() => tool("delete", {id: c.id}))));
   }
 
-  // Shown to everyone, like the status control: the server decides who may assign.
+  // Shown to everyone, like the status control: the server decides who may assign. Built once, so a live
+  // reload keeps a search in progress; reloads only change who it's assigned to.
+  const assign = (to) => act(() => tool("assign", {id: root.id, to}));
+  const assignee = el("span", {});
+  const people = el("span", {class: "people"});
+  const search = el("input", {type: "search", placeholder: "Find a person", "aria-label": "Assign to", oninput: findPeople});
+  const clear = el("button", {class: "link", text: "Clear", onclick: () => assign(null)});
   let searches = 0;
-  function renderAssign() {
-    const assign = (to) => act(() => tool("assign", {id: root.id, to}));
-    const people = el("span", {class: "people"});
-    const search = el("input", {type: "search", placeholder: "Find a person", "aria-label": "Assign to", oninput: () => run(async () => {
-      const text = search.value.trim();
-      const mine = ++searches;
+
+  // Not through run(): a keystroke shouldn't clear an unrelated error.
+  async function findPeople() {
+    const text = search.value.trim();
+    const mine = ++searches;
+    try {
       const found = text ? (await tool("find_people", {text, limit: 8})).people : [];
       // Answers can arrive out of order; only the latest keystroke's may show.
-      if (mine === searches) fill(people, ...found.map((p) => el("button", {text: p.name, onclick: () => assign(p.id)})));
-    })});
-    fill($("assign"),
-      el("span", {}, "Assigned to ", root.assignee
-        ? el("span", {class: "author", text: root.assignee.name}) : el("span", {class: "muted", text: "nobody"})),
-      search,
-      people,
-      el("button", {text: "Assign to me", onclick: () => assign("me")}),
-      root.assignee && el("button", {class: "link", text: "Clear", onclick: () => assign(null)}));
+      if (mine === searches && people.isConnected) fill(people, ...found.map((p) => el("button", {text: p.name, onclick: () => {
+        search.value = "";
+        searches++;
+        fill(people);
+        assign(p.id);
+      }})));
+    } catch (e) {
+      if (mine === searches) report(e);
+    }
+  }
+
+  function renderAssign() {
+    if (!search.isConnected) {
+      fill($("assign"), el("span", {}, "Assigned to ", assignee), search, people,
+        el("button", {text: "Assign to me", onclick: () => assign("me")}), clear);
+    }
+    fill(assignee, root.assignee ? el("span", {class: "author", text: root.assignee.name}) : el("span", {class: "muted", text: "nobody"}));
+    clear.hidden = !root.assignee;
   }
 
   // Reload even after a refusal, so controls never show a state the server rejected.

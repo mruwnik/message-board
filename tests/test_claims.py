@@ -277,7 +277,8 @@ async def test_claim_tools_over_http(tmp_path):
             assert (await a.call("set_status", id=root["id"], to="done"))["status"] == "done"
 
 
-def test_assignment_and_claims(board, db, clock, a, b, stranger, other):
+@pytest.mark.anyio
+async def test_assignment_and_claims(board, db, clock, a, b, stranger, other):
     root = board.post(stranger, title="t")
     board.assign(stranger, root.id, "per_a")
     board.claim(a, root.id)
@@ -286,8 +287,11 @@ def test_assignment_and_claims(board, db, clock, a, b, stranger, other):
     board.assign(b, root.id, None)
     assert claim_row(db, root.id)[:2] == ("in_progress", a.id)
     board.assign(stranger, root.id, "per_a")
+    cursor = (await board.updates(a)).cursor
     board.assign(stranger, root.id, "per_o")
     assert claim_row(db, root.id) == ("open", None, None)
+    assert [(e.id, e.kinds) for e in (await board.updates(a, cursor=cursor)).entries] == [
+        (root.id, ["assigned", "released"])]
     assert events(db, root.id)[-2:] == [
         ("assigned", None, None, None, stranger.id),
         ("released", "in_progress", "open", a.id, stranger.id),
@@ -300,3 +304,9 @@ def test_assignment_and_claims(board, db, clock, a, b, stranger, other):
     board.sweep()
     post = board.get_thread(a, root.id).post
     assert (post.status, post.assignee.id) == ("open", "per_o")
+    # Assigning an unassigned post to anyone but the holder's account ends the claim too.
+    loose = board.post(stranger, title="u")
+    board.claim(a, loose.id)
+    board.assign(stranger, loose.id, "per_o")
+    assert claim_row(db, loose.id) == ("open", None, None)
+    assert events(db, loose.id)[-1] == ("released", "in_progress", "open", a.id, stranger.id)
