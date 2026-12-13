@@ -608,7 +608,8 @@ class Board:
         return Status(row["id"], to, row["claim_expires_at"] if keep else None)
 
     def assign(self, session: Session, id: str, to: str | None) -> Post:
-        """to is an account id, "me" or None to clear. Moving it off the claim holder's account ends the claim."""
+        """to is an account id, "me" or None to clear. Assigning it to an account other than the claim
+        holder's ends the claim, even if it was unassigned."""
         session = live_session(self.db, session.id)
         with self.db.tx() as c:
             row = self._root(session, id, "view")

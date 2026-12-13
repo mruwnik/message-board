@@ -215,8 +215,8 @@ def build_mcp(board: Board, auth: AuthProvider) -> FastMCP:
     async def assign(id: str, to: str | None) -> Post:
         """Assign a root post to a person: an account id from find_people, "me", or null to clear. Separate
         from claim: the assignee's sessions each hear it in updates, and one of them claims the work. Allowed
-        for the author, editors and the current assignee, who may pass it on or clear it. Assigning it away
-        from the claim holder's account ends the claim."""
+        for the author, editors and the current assignee, who may pass it on or clear it. Assigning it to an
+        account other than the claim holder's ends the claim, even if it was unassigned."""
         with tool_errors():
             return board.assign(caller(), id, to)
 
