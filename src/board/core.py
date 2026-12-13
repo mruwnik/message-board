@@ -408,6 +408,11 @@ class Board:
             if row["post_id"] not in (None, post_id):
                 raise BoardError("bad_request", f"{att_id} is already in another post; upload it again")
         c.executemany("UPDATE attachments SET post_id = ? WHERE id = ?", [(post_id, i) for i in ids])
+        # An image edited out stops being served, and the per-post cap holds across edits.
+        c.execute(
+            f"DELETE FROM attachments WHERE post_id = ? AND id NOT IN ({', '.join('?' * len(ids))})",
+            (post_id, *ids),
+        )
 
     def _event(self, c: sqlite3.Connection, session: Session | None, kind: str, post_id: str, root_id: str,
                at: str, **facts: Any) -> None:
@@ -525,6 +530,8 @@ class Board:
     def upload(self, session: Session, data_base64: str, content_type: str) -> Attachment:
         session = live_session(self.db, session.id)
         too_big = BoardError("bad_request", f"an image is at most {MAX_ATTACHMENT_BYTES // 2**20} MB")
+        # GNU base64 wraps its output at 76 columns by default.
+        data_base64 = re.sub(r"[ \t\n\r\f\v]", "", data_base64)
         if len(data_base64) > MAX_ATTACHMENT_BASE64:
             raise too_big
         try:

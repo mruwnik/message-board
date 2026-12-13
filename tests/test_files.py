@@ -43,6 +43,9 @@ def test_upload_checks_bytes_not_the_claimed_type(board, a):
     assert code(board.upload, a, b64(b"RIFF\0\0\0\0WAVE"), "image/webp") == "bad_request"
     assert code(board.upload, a, "", "image/png") == "bad_request"
     assert code(board.upload, a, "not base64!", "image/png") == "bad_request"
+    long_png = PNG + b"\0" * 200
+    wrapped = base64.encodebytes(long_png).decode()  # what GNU base64 prints: lines of 76
+    assert board.get_file(a, board.upload(a, wrapped, "image/png").id).data == long_png
     big = PNG + b"\0" * (MAX_ATTACHMENT_BYTES - len(PNG))
     assert board.upload(a, b64(big), "image/png").size == MAX_ATTACHMENT_BYTES
     assert code(board.upload, a, b64(big + b"\0"), "image/png") == "bad_request"
@@ -69,6 +72,10 @@ def test_references_bind_uploads_to_the_post(board, db, a, b, stranger):
     fresh = board.upload(a, b64(PNG), "image/png")
     board.post(a, id=root.id, body=root.body + ref(fresh.id))
     assert db.conn.execute("SELECT post_id FROM attachments WHERE id = ?", (fresh.id,)).fetchone()[0] == root.id
+    assert board.get_file(stranger, fresh.id).data == PNG
+    board.post(a, id=root.id, body=root.body)
+    for who in (stranger, a):
+        assert code(board.get_file, who, fresh.id) == "not_found"
     again = board.upload(a, b64(PNG), "image/png")
     first = board.post(a, title="r", body=ref(again.id), idempotency_key="k")
     assert board.post(a, title="r", body=ref(again.id), idempotency_key="k").id == first.id
