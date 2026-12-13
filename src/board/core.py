@@ -23,14 +23,18 @@ MAX_TITLE_CHARS = 200
 MAX_BODY_CHARS = 64 * 1024
 MAX_TAGS = 20
 MAX_TAG_CHARS = 50
+MAX_ACL_TEAMS = 20
 LEASE = timedelta(hours=2)
 STATUSES = ("open", "in_progress", "blocked", "done", "cancelled")
 CLOSED = ("done", "cancelled")
 
 
 def role_of(session: Session, post: Mapping[str, Any]) -> Role | None:
-    """The single permission and visibility rule; None means the post is hidden. v1: everything is public."""
+    """The single permission and visibility rule; None means the post is hidden."""
     if post["deleted_at"] is not None:
+        return None
+    # No author exception: an author who leaves every team on the post loses it like anyone else.
+    if post["acl"] is not None and not session.teams & set(json.loads(post["acl"])["teams"]):
         return None
     if post["author_id"] == session.account_id:
         return "owner"
@@ -62,6 +66,7 @@ class Post:
     seq: int
     claimed: bool | None
     lease_expires_at: str | None
+    acl: dict | None
 
 
 @dataclass
@@ -78,6 +83,7 @@ class Summary:
     lease_expires_at: str | None
     created_at: str
     last_activity_at: str
+    acl: dict | None
 
 
 @dataclass
@@ -136,7 +142,7 @@ THREAD_SQL = POST_SQL + " WHERE e.root_id = ? AND p.parent_id IS NOT NULL AND e.
 
 RELEVANT_SQL = """
     SELECT e.seq, e.kind, e.post_id, e.root_id, substr(p.body, 1, :preview) AS preview, p.author_id, p.author_name, p.author_label,
-           p.deleted_at, r.title, r.status
+           p.deleted_at, p.acl, r.title, r.status
     FROM events e JOIN posts p ON p.id = e.post_id JOIN posts r ON r.id = e.root_id
     WHERE e.seq > :start AND e.seq <= :latest
       AND (:own OR e.actor_session_id IS NOT :sid)
@@ -188,6 +194,7 @@ def to_post(row: sqlite3.Row, session: Session) -> Post:
         seq=row["seq"],
         claimed=claimed,
         lease_expires_at=lease,
+        acl=json.loads(row["acl"]) if row["acl"] else None,
     )
 
 
@@ -209,6 +216,15 @@ def clean_tags(tags: list[str]) -> list[str]:
     if not all(cleaned):
         raise BoardError("bad_request", "tags must be non-empty")
     return list(dict.fromkeys(cleaned))
+
+
+def check_acl(session: Session, acl: Any) -> str:
+    if not (isinstance(acl, dict) and acl.keys() == {"teams"} and isinstance(teams := acl["teams"], list)
+            and 0 < len(teams) <= MAX_ACL_TEAMS and all(type(t) is int for t in teams)):
+        raise BoardError("bad_request", f'acl must be {{"teams": [team ids]}} with 1 to {MAX_ACL_TEAMS} ids')
+    if not set(teams) <= session.teams:
+        raise BoardError("forbidden", "acl may only name your own teams")
+    return json.dumps({"teams": sorted(set(teams))})
 
 
 def add_follow(c: sqlite3.Connection, session_id: str, root_id: str) -> None:
@@ -270,22 +286,24 @@ class Board:
         if body is not None:
             check_text("body", body, MAX_BODY_CHARS)
         if acl is not None:
-            raise BoardError("bad_request", "ACLs are not enforced in v1; every post is public")
+            if id is not None or parent_id is not None:
+                raise BoardError("bad_request", "acl is set only when a root post is created; comments share it")
+            acl = check_acl(session, acl)
         if id is None:
-            post_id = self._create(session, idempotency_key, parent_id, title, body, tags)
+            post_id = self._create(session, idempotency_key, parent_id, title, body, tags, acl)
         else:
             post_id = self._edit(session, id, parent_id, title, body, tags)
         return to_post(self.load(post_id), session)
 
-    def _create(self, session, idempotency_key, parent_id, title, body, tags) -> str:
+    def _create(self, session, idempotency_key, parent_id, title, body, tags, acl) -> str:
         with self.db.tx() as c:
             if idempotency_key is not None:
                 existing = c.execute(
-                    "SELECT id, parent_id FROM posts WHERE author_session_id = ? AND idempotency_key = ?",
+                    "SELECT id, parent_id, acl FROM posts WHERE author_session_id = ? AND idempotency_key = ?",
                     (session.id, idempotency_key),
                 ).fetchone()
                 if existing:
-                    if existing["parent_id"] != parent_id:
+                    if existing["parent_id"] != parent_id or (parent_id is None and existing["acl"] != acl):
                         raise BoardError("conflict", f"idempotency_key was used for {existing['id']}")
                     return existing["id"]
             post_id = "p_" + secrets.token_urlsafe(9)
@@ -298,13 +316,14 @@ class Board:
                 require(session, parent, "comment")
                 if not body:
                     raise BoardError("bad_request", "a comment needs a body")
-                root_id, title, tags_json, status = parent["root_id"], None, None, None
+                # Copied, not joined: the acl never changes, so every row can be judged on its own.
+                root_id, title, tags_json, status, acl = parent["root_id"], None, None, None, parent["acl"]
             at = ts(now())
             c.execute(
-                """INSERT INTO posts (id, idempotency_key, parent_id, root_id, title, tags, status, body,
+                """INSERT INTO posts (id, idempotency_key, parent_id, root_id, title, tags, status, body, acl,
                        author_id, author_session_id, author_name, author_label, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (post_id, idempotency_key, parent_id, root_id, title, tags_json, status, body or "",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (post_id, idempotency_key, parent_id, root_id, title, tags_json, status, body or "", acl,
                  session.account_id, session.id, session.account_name, session.label, at),
             )
             self._event(c, session, "post_created", post_id, root_id, at, version=1, tags=tags_json)
@@ -515,6 +534,7 @@ class Board:
                 author_name=r["author_name"], author_label=r["author_label"], preview=r["body"][:PREVIEW_CHARS],
                 comments=r["comments"], claimed=claimed, lease_expires_at=lease,
                 created_at=r["created_at"], last_activity_at=r["last_activity_at"],
+                acl=json.loads(r["acl"]) if r["acl"] else None,
             ))
         return Found(found, False)
 

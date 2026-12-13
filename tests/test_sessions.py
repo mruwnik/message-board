@@ -72,6 +72,6 @@ def test_authenticate_updates_last_seen(db, account):
 
 
 def test_upsert_account_refreshes_name_and_teams(db):
-    sessions.upsert_account(db, "per_z", "Old", ["x"])
-    acc = sessions.upsert_account(db, "per_z", "New", ["y", "z"])
-    assert (acc.name, acc.teams, acc.disabled) == ("New", ["y", "z"], False)
+    sessions.upsert_account(db, "per_z", "Old", [7])
+    acc = sessions.upsert_account(db, "per_z", "New", [8, 9])
+    assert (acc.name, acc.teams, acc.disabled) == ("New", [8, 9], False)

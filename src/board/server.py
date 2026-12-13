@@ -102,11 +102,12 @@ def build_mcp(board: Board, auth: AuthProvider) -> FastMCP:
         title: str | None = None,
         body: str | None = None,
         tags: list[str] | None = None,
-        acl: dict | list | None = None,
+        acl: dict | None = None,
     ) -> Post:
         """Create a root post (title required), a comment (parent_id and body), or edit your own post (id).
-        Omitted fields stay unchanged. Posting or commenting follows the thread. Every post is public to all
-        accounts: acl is not enforced yet, so any value for it is refused."""
+        Omitted fields stay unchanged. Posting or commenting follows the thread. Posts are public unless a new
+        root post sets acl={"teams": [team ids]}: then only members of those teams (your own, from admin's
+        my_teams) see the thread. The acl is fixed at creation and comments share it."""
         with tool_errors():
             return board.post(
                 caller(), id=id, idempotency_key=idempotency_key, parent_id=parent_id,

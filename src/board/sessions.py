@@ -25,7 +25,7 @@ ADMIN_COOKIE = "__Host-board_admin"
 class Account:
     id: str
     name: str
-    teams: list[str]
+    teams: list[int]
     disabled: bool
     lifecycle: str | None = None
 
@@ -39,6 +39,7 @@ class Session:
     kind: str
     created_at: datetime
     expires_at: datetime
+    teams: frozenset[int]
 
 
 def hash_token(token: str) -> str:
@@ -46,7 +47,7 @@ def hash_token(token: str) -> str:
 
 
 def upsert_account(
-    db: Database, public_id: str, name: str, teams: list[str], lifecycle: str | None = None
+    db: Database, public_id: str, name: str, teams: list[int], lifecycle: str | None = None
 ) -> Account:
     with db.tx() as c:
         c.execute(
@@ -97,7 +98,7 @@ def create_key(db: Database, account_id: str, label: str, lifetime: timedelta = 
 
 
 LIVE_SESSION_SQL = """
-    SELECT s.*, a.name AS account_name FROM sessions s JOIN accounts a ON a.id = s.account_id
+    SELECT s.*, a.name AS account_name, a.teams FROM sessions s JOIN accounts a ON a.id = s.account_id
     WHERE {where} AND s.revoked_at IS NULL AND s.expires_at > ? AND a.disabled = 0
 """
 
@@ -111,6 +112,7 @@ def _session(row) -> Session:
         row["kind"],
         parse_ts(row["created_at"]),
         parse_ts(row["expires_at"]),
+        frozenset(json.loads(row["teams"])),
     )
 
 

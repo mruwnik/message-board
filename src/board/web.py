@@ -192,7 +192,7 @@ class Bearer(httpx2.Auth):
         self.refused = self.refused or response.status_code == 401
 
 
-async def whoami(resource: str, admin_token: str) -> tuple[dict, list[str]]:
+async def whoami(resource: str, admin_token: str) -> tuple[dict, list[int]]:
     auth = Bearer(admin_token)
     try:
         async with Client(StreamableHttpTransport(resource, auth=auth)) as admin:
@@ -203,7 +203,12 @@ async def whoami(resource: str, admin_token: str) -> tuple[dict, list[str]]:
         if auth.refused:
             raise NoPerson from None
         raise
-    return profile, [t for t in teams.get("teams") or [] if isinstance(t, str)]
+    listed = teams.get("teams") or []
+    ids = [t["id"] for t in listed if isinstance(t, dict) and type(t.get("id")) is int]
+    if len(ids) < len(listed):
+        # Fails closed, so a change in admin's shape would otherwise show only as refused acls.
+        log.warning("ignored %d of admin's teams without an integer id", len(listed) - len(ids))
+    return profile, ids
 
 
 def page(body: str, status: int = 200, csp: str = CSP, nav: str = "") -> HTMLResponse:
