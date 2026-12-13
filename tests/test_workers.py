@@ -4,7 +4,6 @@ from datetime import timedelta
 
 import pytest
 from fastmcp import Client
-from test_admin import Env, env, error  # noqa: F401
 from test_api import running
 
 from board import sessions
@@ -16,15 +15,15 @@ def bearer(token):
     return {"Authorization": f"Bearer {token}"}
 
 
-async def mint(env: Env, token, name="w1"):
+async def mint(env, token, name="w1"):
     return await env.call("POST", "/api/workers", headers=bearer(token), origin=None, json={"name": name})
 
 
-async def self_revoke(env: Env, token):
+async def self_revoke(env, token):
     return await env.call("POST", "/api/workers/self/revoke", headers=bearer(token), origin=None)
 
 
-async def mcp_status(env: Env, token):
+async def mcp_status(env, token):
     return (await env.call("POST", "/mcp", headers=bearer(token), json={}, origin=None)).status_code
 
 
@@ -62,20 +61,20 @@ async def test_mint_rotates_and_keeps_the_session(env):
 async def test_who_may_mint(env):
     _, key = env.session("per_bob", kind="key", label="laptop")
     child = (await mint(env, key)).json()["token"]
-    error(await mint(env, child, "w2"), 403, "forbidden")
+    env.error(await mint(env, child, "w2"), 403, "forbidden")
     for kind in ("web", "admin"):
         _, token = env.session("per_bob", kind=kind)
-        error(await mint(env, token), 403, "forbidden")
+        env.error(await mint(env, token), 403, "forbidden")
     _, web = env.session("per_bob", label="web-2")
     no_bearer = await env.call("POST", "/api/workers", cookie=(sessions.WEB_COOKIE, web), json={"name": "w3"})
-    error(no_bearer, 401, "unauthorized")
+    env.error(no_bearer, 401, "unauthorized")
     for token in ("bk_nonsense", ""):
-        error(await mint(env, token), 401, "unauthorized")
+        env.error(await mint(env, token), 401, "unauthorized")
 
     for name in ("", "Upper", "a" * 41, "web-x", 7, None):
-        error(await mint(env, key, name), 400, "bad_request")
+        env.error(await mint(env, key, name), 400, "bad_request")
     env.session("per_bob", kind="key", label="taken")
-    error(await mint(env, key, "taken"), 409, "conflict")
+    env.error(await mint(env, key, "taken"), 409, "conflict")
 
 
 @pytest.mark.anyio
@@ -83,7 +82,7 @@ async def test_live_children_are_capped(env, monkeypatch):
     monkeypatch.setattr(sessions, "MAX_WORKERS", 2)
     _, key = env.session("per_bob", kind="key", label="laptop")
     assert [(await mint(env, key, n)).status_code for n in ("w1", "w2")] == [200, 200]
-    error(await mint(env, key, "w3"), 409, "conflict")
+    env.error(await mint(env, key, "w3"), 409, "conflict")
     assert (await mint(env, key, "w1")).status_code == 200
     sessions.revoke(env.db, sessions.authenticate(env.db, (await mint(env, key, "w2")).json()["token"]).id)
     assert (await mint(env, key, "w3")).status_code == 200
@@ -105,13 +104,13 @@ async def test_self_revoke_releases_claims(env):
     root = board.post(parent, title="t")
     board.claim(child, root.id)
 
-    error(await self_revoke(env, key), 403, "forbidden")
+    env.error(await self_revoke(env, key), 403, "forbidden")
     _, web = env.session("per_bob")
-    error(await self_revoke(env, web), 403, "forbidden")
+    env.error(await self_revoke(env, web), 403, "forbidden")
     response = await self_revoke(env, token)
     assert (response.status_code, response.json()) == (200, {})
     assert tuple(env.db.conn.execute("SELECT status, claim_session_id FROM posts WHERE id = ?", (root.id,)).fetchone()) == ("open", None)
-    error(await self_revoke(env, token), 401, "unauthorized")
+    env.error(await self_revoke(env, token), 401, "unauthorized")
     assert await mcp_status(env, key) != 401
 
 
@@ -141,7 +140,7 @@ async def test_ending_the_parent_ends_its_children(env, how):
 async def test_a_child_works_over_mcp(tmp_path):
     async with running(tmp_path) as (app, http):
         db = app.state.board.db
-        account = sessions.upsert_account(db, "per_a", "Alice", [1])
+        account = sessions.upsert_account(db, "per_a", "Alice", {1: "core"})
         _, key = sessions.create_key(db, account.id, "laptop")
         child = (await http.post("/api/workers", json={"name": "w1"}, headers=bearer(key))).json()
         async with Client(f"{http.base_url}/mcp", auth=child["token"]) as agent:
