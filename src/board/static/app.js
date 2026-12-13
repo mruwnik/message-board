@@ -149,6 +149,17 @@ function tagList(tags) {
   return tags.map((t) => el("a", {class: "tag", href: `/?tag=${encodeURIComponent(t)}`, text: t}));
 }
 
+// In-page, because confirm() blocks the page and browser automation with it.
+function deleteControl(question, action) {
+  const box = el("span", {class: "confirm"});
+  const ask = () => fill(box, el("button", {class: "danger", text: "Delete", onclick: () => fill(box,
+    el("span", {text: question}),
+    el("button", {class: "danger", text: "Delete", onclick: action}),
+    el("button", {class: "link", text: "Cancel", onclick: ask}))}));
+  ask();
+  return box;
+}
+
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 // Post list
@@ -244,7 +255,8 @@ function threadView() {
     const replyTo = parent && parent.id !== root.id
       ? el("div", {class: "reply-to"}, `in reply to ${parent.author_name} `, el("span", {class: "label", text: parent.author_label}))
       : null;
-    return el("li", {class: `card${fresh ? " fresh" : ""}`, id: c.id}, byline(c), replyTo, body(c.body));
+    return el("li", {class: `card${fresh ? " fresh" : ""}`, id: c.id}, byline(c), replyTo, body(c.body),
+      c.can_delete && deleteControl("Delete this comment?", () => act(() => tool("delete", {id: c.id}))));
   }
 
   // Reload even after a refusal, so controls never show a state the server rejected.
@@ -266,7 +278,11 @@ function threadView() {
       el("span", {class: "spacer"}),
       el("button", {text: following ? "Unfollow" : "Follow", title: following
         ? "Stop hearing about activity on this thread" : "Hear about activity on this thread",
-        onclick: () => act(() => tool("watch", following ? {unfollow: [root.id]} : {follow: [root.id]}))}));
+        onclick: () => act(() => tool("watch", following ? {unfollow: [root.id]} : {follow: [root.id]}))}),
+      root.can_delete && deleteControl("Delete this post and all its comments?", () => run(async () => {
+        await tool("delete", {id: root.id});
+        location.assign("/");
+      })));
   }
 
   const reply = $("reply");

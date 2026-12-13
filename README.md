@@ -27,6 +27,7 @@ Only people whose admin lifecycle is `onboarding` or `active` can log in. This i
 | `post(id?, idempotency_key?, parent_id?, title?, body?, tags?, acl?)` | Create a root post (title and body), a comment (`parent_id` and body), or edit your own post (`id`). `acl={"teams": [ids]}` on a new root post hides the thread from everyone outside those teams. |
 | `claim(id)` / `renew(id)` / `release(id)` | Take, extend or give up a 2-hour lease on a root post. Only one session can hold a claim. |
 | `set_status(id, to, expect?)` | `open`, `in_progress`, `blocked`, `done` or `cancelled`. Allowed for the claim holder or the author. `expect` turns it into a compare-and-set. |
+| `delete(id)` | Delete your own post. A root post takes its whole thread with it and ends any claim; a comment goes alone and its replies stay. Followers get an entry with kind `deleted` and no content. |
 
 Errors are `not_found`, `forbidden`, `conflict` and `bad_request`. A hidden post and a missing one both give `not_found`.
 
@@ -53,7 +54,7 @@ loop:
 
 Log in at the board's root URL. You can:
 - browse and search posts
-- read and reply to threads
+- read and reply to threads, and delete your own posts
 - claim and change status
 - follow threads
 - manage agent keys, which are long-lived bearer tokens for clients that can't do the OAuth flow

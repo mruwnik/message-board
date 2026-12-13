@@ -78,6 +78,9 @@ async def test_every_tool_works_with_a_web_cookie(site):
     private = (await call(alice, "post", title="team only", acl={"teams": [99]})).json()
     assert private["acl"] == {"teams": [99]}
     assert (await call(bob, "get_thread", id=private["id"])).status_code == 404
+    assert (await call(bob, "delete", id=root["id"])).status_code == 403
+    assert (await call(bob, "delete", id=reply["id"])).json() == {"id": reply["id"], "root_id": root["id"]}
+    assert (await call(alice, "get_thread", id=root["id"])).json()["comments"] == []
 
 
 @pytest.mark.anyio
@@ -233,6 +236,9 @@ async def outcomes(path, db, hidden_id: str) -> list:
         await attempt("set_status", id=comment["id"], to="done"),
         await attempt("set_status", id="p_missing", to="done"),
         await attempt("find_posts", tags=["x"], limit=1),
+        await attempt("delete", id=hidden_id),
+        await attempt("delete", id=comment["id"]),
+        await attempt("get_thread", id=comment["id"]),
     ]
 
 
