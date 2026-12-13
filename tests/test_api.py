@@ -73,6 +73,8 @@ async def test_every_tool_works_with_a_web_cookie(site):
     claimed = (await call(bob, "claim", id=root["id"])).json()
     assert claimed["status"] == "in_progress"
     assert (await call(bob, "renew", id=root["id"])).json()["lease_expires_at"] >= claimed["lease_expires_at"]
+    assert [p["id"] for p in (await call(bob, "find_posts", claimed_by="me")).json()["posts"]] == [root["id"]]
+    assert (await call(alice, "find_posts", claimed_by="me")).json()["posts"] == []
     assert (await call(bob, "release", id=root["id"])).json()["status"] == "open"
     assert (await call(alice, "set_status", id=root["id"], to="done", expect="open")).json()["status"] == "done"
     assert (await call(alice, "find_people", text="bo")).json() == {"people": [{"id": "per_b", "name": "Bob"}]}

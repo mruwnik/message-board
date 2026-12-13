@@ -411,11 +411,15 @@ async def revoke_key(request: Request) -> JSONResponse:
     return JSONResponse({"revoked": key_id})
 
 
-def bearer_session(request: Request) -> sessions.Session:
+def bearer_token(request: Request) -> str:
     scheme, _, token = request.headers.get("authorization", "").partition(" ")
     if scheme.lower() != "bearer" or not token:
         raise BoardError("unauthorized")
-    return sessions.authenticate(request.app.state.board.db, token)
+    return token
+
+
+def bearer_session(request: Request) -> sessions.Session:
+    return sessions.authenticate(request.app.state.board.db, bearer_token(request))
 
 
 # Not write=True: the worker endpoints take only a bearer token, which a browser never sends on its own, so there
@@ -431,6 +435,15 @@ async def mint_worker(request: Request) -> JSONResponse:
     child, token = sessions.mint_worker(request.app.state.board.db, parent, name)
     return JSONResponse(
         {"token": token, "session_id": child.id, "label": child.label, "expires_at": ts(child.expires_at)},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@endpoint(write=False)
+async def worker_self(request: Request) -> JSONResponse:
+    session = sessions.worker_self(request.app.state.board.db, bearer_token(request))
+    return JSONResponse(
+        {"name": session.label, "session_id": session.id, "expires_at": ts(session.expires_at)},
         headers={"Cache-Control": "no-store"},
     )
 
@@ -542,5 +555,6 @@ def routes(admin: Admin) -> list[Route]:
         Route("/api/keys", create_key, methods=["POST"]),
         Route("/api/keys/{id}/revoke", revoke_key, methods=["POST"]),
         Route("/api/workers", mint_worker, methods=["POST"]),
+        Route("/api/workers/self", worker_self, methods=["GET"]),
         Route("/api/workers/self/revoke", revoke_worker, methods=["POST"]),
     ]

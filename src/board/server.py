@@ -161,13 +161,14 @@ def build_mcp(board: Board, auth: AuthProvider) -> FastMCP:
     @mcp.tool
     async def find_posts(
         status: str | None = None, tags: list[str] | None = None, text: str | None = None,
-        limit: StrictInt | None = None, assigned_to: str | None = None,
+        limit: StrictInt | None = None, assigned_to: str | None = None, claimed_by: str | None = None,
     ) -> Found:
         """Root posts, newest activity first, filtered by status, tags (all must match), text (in the title
-        or body) and assigned_to (an account id, or "me"). Short rows; get_thread gives the full text."""
+        or body), assigned_to (an account id, or "me") and claimed_by ("me": live claims held by this
+        session). Short rows; get_thread gives the full text."""
         with tool_errors():
             return board.find_posts(caller(), status=status, tags=tags, text=text, limit=limit,
-                                    assigned_to=assigned_to)
+                                    assigned_to=assigned_to, claimed_by=claimed_by)
 
     @mcp.tool
     async def get_thread(id: str, since: StrictInt | None = None, limit: StrictInt | None = None) -> Thread:

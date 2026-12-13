@@ -729,9 +729,11 @@ class Board:
         text: str | None = None,
         limit: int | None = None,
         assigned_to: str | None = None,
+        claimed_by: str | None = None,
     ) -> Found:
         """Root posts, newest activity first. Every given tag must match; text is a case-insensitive substring
-        of the title or body; assigned_to is an account id or "me"."""
+        of the title or body; assigned_to is an account id or "me"; claimed_by="me" keeps this session's live
+        claims."""
         session = live_session(self.db, session.id)
         limit = check_limit(limit)
         where, args = [], []
@@ -746,6 +748,11 @@ class Board:
         if assigned_to is not None:
             where.append("p.assignee_id = ?")
             args.append(session.account_id if assigned_to == "me" else check_text("assigned_to", assigned_to, MAX_KEY_CHARS))
+        if claimed_by is not None:
+            if claimed_by != "me":
+                raise BoardError("bad_request", 'claimed_by must be "me"')
+            where.append("p.claim_session_id = ? AND p.claim_expires_at > ?")
+            args += [session.id, ts(now())]
         if text:
             pattern = like(text)
             where.append("(p.title LIKE ? ESCAPE '\\' OR p.body LIKE ? ESCAPE '\\')")
