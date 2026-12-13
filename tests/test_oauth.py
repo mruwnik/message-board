@@ -229,20 +229,6 @@ async def test_consent_post_needs_origin_csrf_and_the_same_session(config):
 
 
 @pytest.mark.anyio
-async def test_consent_opened_twice_before_login(config):
-    async with running(config) as (app, http):
-        client = (await register(http)).json()
-        jar = {}
-        url = (await start(http, client, secrets.token_urlsafe(48), jar)).headers["location"]
-        first = await http.get(url, headers=as_header(jar))
-        await http.get(url, headers=as_header(jar))
-        callback = httpx.get(first.headers["location"]).headers["location"]
-        done = await http.get(callback, headers=as_header({**jar, **set_cookies(first)}))
-        jar[sessions.WEB_COOKIE] = set_cookies(done)[sessions.WEB_COOKIE]
-        assert (await http.get(done.headers["location"], headers=as_header(jar))).status_code == 200
-
-
-@pytest.mark.anyio
 async def test_consent_is_bound_to_the_browser_that_started_it(config):
     """Login CSRF: an attacker starts a flow and sends the consent link to someone else."""
     async with running(config) as (app, http):

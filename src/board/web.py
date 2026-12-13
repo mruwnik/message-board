@@ -10,6 +10,7 @@ import os
 import secrets
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -39,6 +40,15 @@ LOGIN_TTL = 600
 REGISTERED_TTL = 600
 MAX_PENDING = 1000
 OnSession = Callable[[str], None]
+
+
+@dataclass(frozen=True)
+class PendingLogin:
+    verifier: str
+    client_id: str
+    next_path: str
+    on_session: OnSession | None
+    expires: float
 WEB_LIFETIME = timedelta(days=7)
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self';"
@@ -61,7 +71,7 @@ class Admin:
         self.callback = f"{self.base_url}{CALLBACK_PATH}"
         self.state_file = Path(config.state_path)
         self.lock = asyncio.Lock()
-        self.pending: dict[str, tuple[str, str, str, OnSession | None, float]] = {}
+        self.pending: dict[str, PendingLogin] = {}
         self.checked: tuple[str, float] | None = None
 
     def known(self) -> str | None:
@@ -141,11 +151,11 @@ class Admin:
 
     def begin(self, client_id: str, next_path: str, on_session: OnSession | None = None) -> tuple[str, str]:
         at = time.monotonic()
-        self.pending = {k: v for k, v in self.pending.items() if v[-1] > at}
+        self.pending = {k: v for k, v in self.pending.items() if v.expires > at}
         while len(self.pending) >= MAX_PENDING:
             del self.pending[next(iter(self.pending))]
         state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(48)
-        self.pending[state] = (verifier, client_id, next_path, on_session, at + LOGIN_TTL)
+        self.pending[state] = PendingLogin(verifier, client_id, next_path, on_session, at + LOGIN_TTL)
         query = urlencode({
             "response_type": "code", "client_id": client_id, "redirect_uri": self.callback,
             "code_challenge": challenge(verifier), "code_challenge_method": "S256", "state": state,
@@ -153,9 +163,9 @@ class Admin:
         })
         return state, f"{self.url}/authorize?{query}"
 
-    def finish(self, state: str) -> tuple[str, str, str, OnSession | None] | None:
-        verifier, client_id, next_path, on_session, expires = self.pending.pop(state, ("", "", "", None, 0.0))
-        return (verifier, client_id, next_path, on_session) if expires > time.monotonic() else None
+    def finish(self, state: str) -> PendingLogin | None:
+        login = self.pending.pop(state, None)
+        return login if login and login.expires > time.monotonic() else None
 
 
 def challenge(verifier: str) -> str:
@@ -420,7 +430,7 @@ def routes(admin: Admin) -> list[Route]:
         pending = admin.finish(state)
         if pending is None:
             return refusal("This login has expired. Log in again.", 400)
-        verifier, client_id, next_path, on_session = pending
+        verifier, client_id, next_path, on_session = pending.verifier, pending.client_id, pending.next_path, pending.on_session
         if "code" not in request.query_params:
             if request.query_params.get("error") in REJECTED_CLIENT:
                 # Anyone can forge this redirect, so it only makes the next login probe, never re-register.
