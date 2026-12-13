@@ -612,7 +612,8 @@ class Board:
         session = live_session(self.db, session.id)
         with self.db.tx() as c:
             row = self._root(session, id, "view")
-            require(session, row, "assign")
+            if not allows(session, row, "assign"):
+                raise BoardError("forbidden", "only the author, an editor or the current assignee can change the assignee")
             target = session.account_id if to == "me" else to
             if target is not None:
                 check_text("to", target, MAX_KEY_CHARS)

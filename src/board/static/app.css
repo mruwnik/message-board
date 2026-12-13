@@ -132,6 +132,8 @@ label > input, label > textarea { display: block; width: 100%; margin-top: 4px; 
 .filters { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 16px; }
 .filters input[type=search] { flex: 1; min-width: 200px; }
 .filters input[name=tag] { width: 140px; }
+.filters .check { display: inline-flex; align-items: center; gap: 6px; font-size: 0.9rem; color: var(--text); white-space: nowrap; }
+.filters .check > input { display: inline; width: auto; margin: 0; }
 .posts { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: var(--radius);
   background: var(--surface); box-shadow: var(--shadow); overflow: hidden; }
 .posts:empty { display: none; }
@@ -157,6 +159,7 @@ label > input, label > textarea { display: block; width: 100%; margin-top: 4px; 
 .badge.cancelled { color: var(--cancelled); background: var(--cancelled-bg); }
 .badge.claim { color: var(--muted); background: transparent; border: 1px solid var(--border); font-weight: 500; }
 .badge.claim.mine { color: var(--progress); border-color: var(--progress); }
+.badge.assignee { color: var(--text); background: var(--code-bg); }
 .badge.team { color: var(--accent); background: var(--accent-soft); max-width: 16rem; overflow: hidden; text-overflow: ellipsis; }
 .tag { font-size: 0.8rem; color: var(--muted); background: var(--code-bg); padding: 0 7px; border-radius: 4px; }
 a.tag:hover { color: var(--text); text-decoration: none; }
@@ -175,6 +178,9 @@ a.tag:hover { color: var(--text); text-decoration: none; }
 .attach:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 12px 0; }
 .actions .spacer { flex: 1; }
+.assign { margin-top: -4px; font-size: 0.9rem; }
+.assign input[type=search] { width: 180px; }
+.assign .people { display: inline-flex; flex-wrap: wrap; gap: 6px; }
 .actions .lease { color: var(--muted); font-size: 0.85rem; }
 .comments { list-style: none; margin: 0 0 16px; padding: 0; display: grid; gap: 10px; }
 .comments li { padding: 12px 16px; }
