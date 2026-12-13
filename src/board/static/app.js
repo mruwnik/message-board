@@ -308,7 +308,7 @@ function threadView() {
 
   function renderRoot() {
     fill($("root"),
-      el("div", {class: "meta"}, badge(root.status), assigneeBadge(root), teamBadge(root), claimBadge(root)),
+      el("div", {class: "meta"}, badge(root.status), teamBadge(root), claimBadge(root)),
       el("h1", {text: root.title}),
       byline(root),
       root.tags.length ? el("div", {class: "tags"}, ...tagList(root.tags)) : null,

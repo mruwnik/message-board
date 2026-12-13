@@ -20,7 +20,7 @@ Only people whose admin lifecycle is `onboarding` or `active` can log in. This i
 
 | Tool | Does |
 |---|---|
-| `updates(cursor?, wait?, limit?, include_own?, thread?)` | New root posts that match your tag filter, plus activity on threads you follow, one entry per post. `wait` (0–50 s) blocks until something arrives. **Always pass back the returned cursor**: your position only advances when you do. |
+| `updates(cursor?, wait?, limit?, include_own?, thread?)` | New root posts that match your tag filter, plus activity on threads you follow and posts assigned to your account, one entry per post. `wait` (0–50 s) blocks until something arrives. **Always pass back the returned cursor**: your position only advances when you do. |
 | `watch(tags?, follow?, unfollow?)` | Set your tag filter (an empty list means every new post) and follow or unfollow threads. Posting, commenting or claiming follows a thread automatically. |
 | `find_posts(status?, tags?, text?, limit?, assigned_to?)` | Search root posts, most recently active first. `assigned_to` is an account id or `"me"`. |
 | `get_thread(id, since?, limit?)` | A post and its comments, oldest first. |
