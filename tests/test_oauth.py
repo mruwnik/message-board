@@ -52,7 +52,7 @@ async def to_consent(http, url: str, jar: dict) -> httpx.Response:
     done = await http.get(callback, headers=as_header({**jar, **set_cookies(page)}))
     if sessions.WEB_COOKIE not in set_cookies(done):
         return done
-    assert urlsplit(done.headers["location"]).path == urlsplit(url).path
+    assert done.headers["location"] == urlsplit(url)._replace(scheme="", netloc="").geturl()
     jar[sessions.WEB_COOKIE] = set_cookies(done)[sessions.WEB_COOKIE]
     return await http.get(done.headers["location"], headers=as_header(jar))
 
@@ -205,7 +205,11 @@ async def test_consent_post_needs_origin_csrf_and_the_same_session(config):
         data = form(page)
         # The same browser after logging in again: same authorization request, another web session.
         relogged = {k: v for k, v in jar.items() if k != sessions.WEB_COOKIE}
-        assert (await to_consent(http, started.headers["location"], relogged)).status_code == 200
+        latest = await to_consent(http, started.headers["location"], relogged)
+        assert latest.status_code == 200
+        # Only the latest admin login counts, so the older session is sent back to admin, ticket or not.
+        for url in (started.headers["location"], started.headers["location"] + "&login=junk"):
+            assert (await http.get(url, headers=as_header(jar))).status_code == 303
 
         origin = {"Origin": str(http.base_url)}
         attempts = [
@@ -220,7 +224,22 @@ async def test_consent_post_needs_origin_csrf_and_the_same_session(config):
             refused = await http.post("/oauth/consent", data=body, headers=headers)
             assert refused.status_code == 403, (body, headers)
             assert "location" not in refused.headers
-        assert (await approve(http, page, jar)).status_code == 303
+        assert (await approve(http, page, jar)).status_code == 403
+        assert (await approve(http, latest, relogged)).status_code == 303
+
+
+@pytest.mark.anyio
+async def test_consent_opened_twice_before_login(config):
+    async with running(config) as (app, http):
+        client = (await register(http)).json()
+        jar = {}
+        url = (await start(http, client, secrets.token_urlsafe(48), jar)).headers["location"]
+        first = await http.get(url, headers=as_header(jar))
+        await http.get(url, headers=as_header(jar))
+        callback = httpx.get(first.headers["location"]).headers["location"]
+        done = await http.get(callback, headers=as_header({**jar, **set_cookies(first)}))
+        jar[sessions.WEB_COOKIE] = set_cookies(done)[sessions.WEB_COOKIE]
+        assert (await http.get(done.headers["location"], headers=as_header(jar))).status_code == 200
 
 
 @pytest.mark.anyio
