@@ -345,6 +345,10 @@ async def test_delete(board, db, a, b, stranger):
     assert [c.id for c in board.get_thread(a, root.id).comments] == [reply.id]
     assert code(board.delete, stranger, first.id) == "not_found"
     assert code(board.post, a, parent_id=first.id, body="x") == "not_found"
+    entries = (await board.updates(stranger, cursor=start, include_own=True)).entries
+    assert [(e.id, e.kinds, e.preview, e.title, e.status) for e in entries] == [
+        (first.id, ["deleted"], "", "t", "open")
+    ]
 
     board.claim(stranger, root.id)
     board.delete(b, root.id)

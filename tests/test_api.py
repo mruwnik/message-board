@@ -194,6 +194,41 @@ if (Date.now() - start > 100) throw new Error("slow");
     subprocess.run(["node", "-e", script, json.dumps(FENCE_CASES)], check=True, timeout=30)
 
 
+LEAVE_CASES = [
+    # (opened id, root id, does the root still exist, where the tab goes)
+    ("p_root", "p_root", False, "/"),
+    ("p_comment", "p_root", True, "/posts/p_root"),
+    ("p_comment", "p_root", False, "/"),
+]
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_a_thread_deleted_elsewhere_sends_the_tab_away():
+    js = (STATIC / "app.js").read_text()
+    script = "\n".join(re.search(pattern, js, re.S | re.M).group(0) for pattern in (
+        r"^class Unauthorized.*?$", r"^class NotFound.*?$", r"^async function http\(.*?^\}$", r"^const tool = .*?$",
+        r"^async function leave\(.*?^\}$", r"^async function listen\(.*?^\}$")) + r"""
+(async () => {
+  for (const [id, rootId, rootExists, expected] of JSON.parse(process.argv[1])) {
+    let polls = 0;
+    globalThis.setTimeout = (f) => f();
+    globalThis.fetch = async (path, {body}) => {
+      const args = JSON.parse(body);
+      const status = path.endsWith("/updates") ? (polls++ === 0 ? 200 : polls < 3 ? 500 : 404)
+        : path.endsWith("/get_thread") && args.id === rootId && rootExists ? 200 : 404;
+      return {status, ok: status === 200, json: async () => status === 200 ? {cursor: "1", entries: []} : {error: "x"}};
+    };
+    const went = new Promise((resolve) => { globalThis.location = {replace: resolve, assign: resolve}; });
+    const view = {thread: id, load() {}, refresh() {}, gone: () => leave(id, rootId)};
+    listen(view);
+    const to = await went;
+    if (to !== expected || polls !== 3) throw new Error(JSON.stringify([id, rootExists, to, polls]));
+  }
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+    subprocess.run(["node", "-e", script, json.dumps(LEAVE_CASES)], check=True, timeout=30)
+
+
 class Browser:
     def __init__(self, http, headers):
         self.http, self.headers = http, headers

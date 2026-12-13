@@ -155,7 +155,7 @@ THREAD_SQL = POST_SQL + " WHERE e.root_id = ? AND p.parent_id IS NOT NULL AND e.
 
 RELEVANT_SQL = """
     SELECT e.seq, e.kind, e.post_id, e.root_id, substr(p.body, 1, :preview) AS preview, p.author_id, p.author_name, p.author_label,
-           p.deleted_at, p.acl, r.title, r.status
+           p.deleted_at, p.acl, r.title, r.status, r.deleted_at AS root_deleted_at
     FROM events e JOIN posts p ON p.id = e.post_id JOIN posts r ON r.id = e.root_id
     WHERE e.seq > :start AND e.seq <= :latest
       AND (:own OR e.actor_session_id IS NOT :sid)
@@ -646,6 +646,7 @@ class Board:
         for r in rows:
             entry = entries.get(r["post_id"])
             gone = r["deleted_at"] is not None
+            root_gone = r["root_deleted_at"] is not None
             if entry is None:
                 # A deleted post's own deletion is still news to those who could see it.
                 if role_of(session, dict(r, deleted_at=None) if r["kind"] == "deleted" else r) is None:
@@ -656,8 +657,8 @@ class Board:
                 entry = entries[r["post_id"]] = Entry(
                     id=r["post_id"],
                     root_id=r["root_id"],
-                    title=None if gone else r["title"],
-                    status=None if gone else r["status"],
+                    title=None if root_gone else r["title"],
+                    status=None if root_gone else r["status"],
                     author_name=r["author_name"],
                     author_label=r["author_label"],
                     preview="" if gone else r["preview"],
