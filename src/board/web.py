@@ -9,6 +9,8 @@ import logging
 import os
 import secrets
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -37,6 +39,16 @@ LOGIN_TTL = 600
 # /login is unauthenticated: without these, every hit would probe admin and hold memory for LOGIN_TTL.
 REGISTERED_TTL = 600
 MAX_PENDING = 1000
+OnSession = Callable[[str], None]
+
+
+@dataclass(frozen=True)
+class PendingLogin:
+    verifier: str
+    client_id: str
+    next_path: str
+    on_session: OnSession | None
+    expires: float
 WEB_LIFETIME = timedelta(days=7)
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self';"
@@ -59,7 +71,7 @@ class Admin:
         self.callback = f"{self.base_url}{CALLBACK_PATH}"
         self.state_file = Path(config.state_path)
         self.lock = asyncio.Lock()
-        self.pending: dict[str, tuple[str, str, str, float]] = {}
+        self.pending: dict[str, PendingLogin] = {}
         self.checked: tuple[str, float] | None = None
 
     def known(self) -> str | None:
@@ -137,13 +149,13 @@ class Admin:
         log.info("registered with admin at %s", self.url)
         return client_id
 
-    def begin(self, client_id: str, next_path: str) -> tuple[str, str]:
+    def begin(self, client_id: str, next_path: str, on_session: OnSession | None = None) -> tuple[str, str]:
         at = time.monotonic()
-        self.pending = {k: v for k, v in self.pending.items() if v[3] > at}
+        self.pending = {k: v for k, v in self.pending.items() if v.expires > at}
         while len(self.pending) >= MAX_PENDING:
             del self.pending[next(iter(self.pending))]
         state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(48)
-        self.pending[state] = (verifier, client_id, next_path, at + LOGIN_TTL)
+        self.pending[state] = PendingLogin(verifier, client_id, next_path, on_session, at + LOGIN_TTL)
         query = urlencode({
             "response_type": "code", "client_id": client_id, "redirect_uri": self.callback,
             "code_challenge": challenge(verifier), "code_challenge_method": "S256", "state": state,
@@ -151,9 +163,9 @@ class Admin:
         })
         return state, f"{self.url}/authorize?{query}"
 
-    def finish(self, state: str) -> tuple[str, str, str] | None:
-        verifier, client_id, next_path, expires = self.pending.pop(state, ("", "", "", 0.0))
-        return (verifier, client_id, next_path) if expires > time.monotonic() else None
+    def finish(self, state: str) -> PendingLogin | None:
+        login = self.pending.pop(state, None)
+        return login if login and login.expires > time.monotonic() else None
 
 
 def challenge(verifier: str) -> str:
@@ -388,8 +400,9 @@ class RegistrationRefused(Exception):
     """Admin answered /register with an OAuth error, e.g. a callback missing from its redirect allowlist."""
 
 
-async def start_login(admin: Admin, next_path: str = "/") -> Response:
-    """next_path must come from the board's own code, never from the request, or this is an open redirect."""
+async def start_login(admin: Admin, next_path: str = "/", on_session: OnSession | None = None) -> Response:
+    """next_path must come from the board's own code, never from the request, or this is an open redirect.
+    on_session gets the id of the web session this login creates."""
     try:
         async with httpx.AsyncClient(timeout=15) as http:
             client_id = await admin.client_id(http)
@@ -399,7 +412,7 @@ async def start_login(admin: Admin, next_path: str = "/") -> Response:
     except (httpx.HTTPError, KeyError, ValueError) as e:
         log.warning("admin registration failed: %s", type(e).__name__)
         return refusal("Could not reach admin to log in. Try again later.", 502)
-    state, url = admin.begin(client_id, next_path)
+    state, url = admin.begin(client_id, next_path, on_session)
     response = RedirectResponse(url, 303)
     response.set_cookie(LOGIN_COOKIE, state, max_age=LOGIN_TTL, path="/", secure=True, httponly=True, samesite="lax")
     return response
@@ -417,7 +430,7 @@ def routes(admin: Admin) -> list[Route]:
         pending = admin.finish(state)
         if pending is None:
             return refusal("This login has expired. Log in again.", 400)
-        verifier, client_id, next_path = pending
+        verifier, client_id, next_path, on_session = pending.verifier, pending.client_id, pending.next_path, pending.on_session
         if "code" not in request.query_params:
             if request.query_params.get("error") in REJECTED_CLIENT:
                 # Anyone can forge this redirect, so it only makes the next login probe, never re-register.
@@ -456,7 +469,9 @@ def routes(admin: Admin) -> list[Route]:
         if account.disabled:
             return refusal("This account is disabled.", 403)
         # Random, so two logins at once cannot pick the same label.
-        _, token = sessions.create_session(db, account.id, f"web-{secrets.token_hex(4)}", "web", WEB_LIFETIME)
+        session, token = sessions.create_session(db, account.id, f"web-{secrets.token_hex(4)}", "web", WEB_LIFETIME)
+        if on_session:
+            on_session(session.id)
         done = RedirectResponse(next_path, 303)
         done.delete_cookie(LOGIN_COOKIE, path="/", secure=True, httponly=True, samesite="lax")
         done.set_cookie(

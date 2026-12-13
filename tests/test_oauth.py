@@ -44,7 +44,7 @@ async def start(http, client, verifier, jar: dict, redirect: str = REDIRECT, **p
 
 
 async def to_consent(http, url: str, jar: dict) -> httpx.Response:
-    """GETs a consent URL, logging in through the stub first if the browser has no web session."""
+    """GETs a consent URL, logging in through the stub first as the board asks."""
     page = await http.get(url, headers=as_header(jar))
     if page.status_code != 303:
         return page
@@ -52,7 +52,7 @@ async def to_consent(http, url: str, jar: dict) -> httpx.Response:
     done = await http.get(callback, headers=as_header({**jar, **set_cookies(page)}))
     if sessions.WEB_COOKIE not in set_cookies(done):
         return done
-    assert urlsplit(done.headers["location"]).path == urlsplit(url).path
+    assert done.headers["location"] == urlsplit(url)._replace(scheme="", netloc="").geturl()
     jar[sessions.WEB_COOKIE] = set_cookies(done)[sessions.WEB_COOKIE]
     return await http.get(done.headers["location"], headers=as_header(jar))
 
@@ -94,7 +94,7 @@ async def mcp_status(http, token: str) -> int:
 
 
 @pytest.mark.anyio
-async def test_mcp_login_flow(config):
+async def test_mcp_login_flow(config, admin):
     async with running(config) as (app, http):
         registered = await register(http)
         assert registered.status_code == 201
@@ -129,9 +129,16 @@ async def test_mcp_login_flow(config):
         for secret in (token, code, "test_access_token_", "test_refresh_token_"):
             assert secret not in dump
 
-        # Consent is asked again for every authorization, even with a live web session.
+        # Every authorization goes through admin and consent again, even with a live web session, so admin's
+        # teams and lifecycle are read at each MCP login.
+        teams = db.conn.execute("SELECT teams FROM accounts").fetchone()[0]
+        with db.tx() as c:
+            c.execute("UPDATE accounts SET teams = '[]'")
+        calls_before = admin["calls"].read_text().split()
         _, again = await get_code(http, client, verifier, jar)
         assert field(again, "label") == "claude-code-2"
+        assert admin["calls"].read_text().split()[len(calls_before):] == ["my_profile", "my_teams"]
+        assert db.conn.execute("SELECT teams FROM accounts").fetchone()[0] == teams
 
         revoked = await http.post(
             f"/api/keys/{session.id}/revoke", headers={**as_header(jar), "Origin": str(http.base_url)}
@@ -198,7 +205,11 @@ async def test_consent_post_needs_origin_csrf_and_the_same_session(config):
         data = form(page)
         # The same browser after logging in again: same authorization request, another web session.
         relogged = {k: v for k, v in jar.items() if k != sessions.WEB_COOKIE}
-        assert (await to_consent(http, started.headers["location"], relogged)).status_code == 200
+        latest = await to_consent(http, started.headers["location"], relogged)
+        assert latest.status_code == 200
+        # Only the latest admin login counts, so the older session is sent back to admin, ticket or not.
+        for url in (started.headers["location"], started.headers["location"] + "&login=junk"):
+            assert (await http.get(url, headers=as_header(jar))).status_code == 303
 
         origin = {"Origin": str(http.base_url)}
         attempts = [
@@ -213,7 +224,8 @@ async def test_consent_post_needs_origin_csrf_and_the_same_session(config):
             refused = await http.post("/oauth/consent", data=body, headers=headers)
             assert refused.status_code == 403, (body, headers)
             assert "location" not in refused.headers
-        assert (await approve(http, page, jar)).status_code == 303
+        assert (await approve(http, page, jar)).status_code == 403
+        assert (await approve(http, latest, relogged)).status_code == 303
 
 
 @pytest.mark.anyio

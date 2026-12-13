@@ -8,7 +8,7 @@ import re
 import secrets
 import time
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from urllib.parse import urlencode, urlsplit
 
 from fastmcp.server.auth.auth import AccessToken, OAuthProvider
@@ -63,6 +63,9 @@ class Pending:
     params: AuthorizationParams
     browser_hash: str
     expires: float
+    # Set only by an admin login started for this request, so admin's teams and lifecycle are read at every MCP
+    # login.
+    session_id: str = ""
 
 
 class Code(AuthorizationCode):
@@ -258,9 +261,17 @@ Approving sends it a key and returns you to <strong>{html.escape(target.netloc)}
         try:
             session = web_session(request)
         except BoardError:
-            return await start_login(self.admin, f"{CONSENT_PATH}?{urlencode({'req': req})}")
+            session = None
+        if session is None or session.id != pending.session_id:
+            return await start_login(
+                self.admin, f"{CONSENT_PATH}?{urlencode({'req': req})}", lambda session_id: self.bind(req, session_id)
+            )
         label = default_label(self.db, session.account_id, pending.client.client_name)
         return self.render(req, session, pending.client, pending.params, label)
+
+    def bind(self, req: str, session_id: str) -> None:
+        if req in self.pending:
+            self.pending[req] = replace(self.pending[req], session_id=session_id)
 
     async def consent(self, request: Request) -> Response:
         try:
@@ -273,7 +284,7 @@ Approving sends it a key and returns you to <strong>{html.escape(target.netloc)}
         if not (isinstance(req, str) and isinstance(csrf, str) and hmac.compare_digest(csrf.encode(), self.csrf(req, session.id).encode())):
             return refusal("This approval did not come from your board session.", 403)
         pending = self.live(req, request)
-        if pending is None:
+        if pending is None or pending.session_id != session.id:
             return refusal(STALE, 403)
         client, params = pending.client, pending.params
         redirect = str(params.redirect_uri)
