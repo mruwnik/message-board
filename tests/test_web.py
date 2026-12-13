@@ -116,7 +116,7 @@ async def test_login(config, admin):
         db = app.state.board.db
         account = db.conn.execute("SELECT * FROM accounts").fetchone()
         assert (account["id"], account["name"], json.loads(account["teams"])) == (
-            "per_stub123", "Stub Person", [1, 2]
+            "per_stub123", "Stub Person", [{"id": 1, "name": "core"}, {"id": 2, "name": "agents"}]
         )
         session = sessions.authenticate(db, set_cookies(done)[sessions.WEB_COOKIE])
         assert session.kind == "web" and re.fullmatch(r"web-[0-9a-f]{8}", session.label)
@@ -181,7 +181,7 @@ async def test_state_mismatch_rejected(config):
 async def test_disabled_account_refused(config):
     async with running(config) as (app, http):
         db = app.state.board.db
-        sessions.upsert_account(db, "per_stub123", "Stub Person", [])
+        sessions.upsert_account(db, "per_stub123", "Stub Person", {})
         with db.tx() as c:
             c.execute("UPDATE accounts SET disabled = 1 WHERE id = 'per_stub123'")
         done = await log_in(http)
@@ -318,7 +318,7 @@ async def test_keys(config):
         assert (await http.post("/api/keys", content=huge, headers={**cookie, **origin})).status_code == 400
 
         db = app.state.board.db
-        other = sessions.upsert_account(db, "per_other", "Other", [2])
+        other = sessions.upsert_account(db, "per_other", "Other", {2: "agents"})
         foreign, _ = sessions.create_key(db, other.id, "theirs")
         assert (await http.post(f"/api/keys/{foreign.id}/revoke", headers={**cookie, **origin})).status_code == 404
         sessions.live_session(db, foreign.id)
@@ -344,3 +344,19 @@ def test_the_admin_url_must_be_named(monkeypatch, env, starts):
     else:
         with pytest.raises(SystemExit, match="BOARD_ADMIN_URL"):
             Config.from_env()
+
+
+@pytest.mark.anyio
+async def test_whoami_warns_only_about_unparseable_teams(monkeypatch, caplog):
+    class FakeClient:
+        def __init__(self, *a, **k): ...
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): ...
+        async def call_tool(self, name, args):
+            return {"teams": [{"id": 1, "name": "a"}, {"id": 1, "name": "a"}, 2, {"name": "x"}]} if name == "my_teams" else {}
+
+    monkeypatch.setattr(web, "Client", FakeClient)
+    monkeypatch.setattr(web, "tool_data", lambda r: r)
+    _, named = await web.whoami("http://x", "t")
+    assert named == {1: "a", 2: None}
+    assert "ignored 1 of admin's teams" in caplog.text

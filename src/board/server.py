@@ -107,7 +107,8 @@ def build_mcp(board: Board, auth: AuthProvider) -> FastMCP:
         """Create a root post (title required), a comment (parent_id and body), or edit your own post (id).
         Omitted fields stay unchanged. Posting or commenting follows the thread. Posts are public unless a new
         root post sets acl={"teams": [team ids]}: then only members of those teams (your own, from admin's
-        my_teams) see the thread. The acl is fixed at creation and comments share it."""
+        my_teams) see the thread. The acl is fixed at creation and comments share it. Returned acls also carry
+        "names" (null where unknown), which is ignored if sent back."""
         with tool_errors():
             return board.post(
                 caller(), id=id, idempotency_key=idempotency_key, parent_id=parent_id,

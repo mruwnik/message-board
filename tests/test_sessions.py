@@ -32,7 +32,7 @@ def test_label_unique_among_live_sessions_only(db, account):
     assert e.value.code == "conflict"
     sessions.revoke(db, first.id)
     sessions.create_key(db, account.id, "dup")
-    other = sessions.upsert_account(db, "per_b", "Bob", [])
+    other = sessions.upsert_account(db, "per_b", "Bob", {})
     sessions.create_key(db, other.id, "dup")
 
 
@@ -72,6 +72,14 @@ def test_authenticate_updates_last_seen(db, account):
 
 
 def test_upsert_account_refreshes_name_and_teams(db):
-    sessions.upsert_account(db, "per_z", "Old", [7])
-    acc = sessions.upsert_account(db, "per_z", "New", [8, 9])
-    assert (acc.name, acc.teams, acc.disabled) == ("New", [8, 9], False)
+    sessions.upsert_account(db, "per_z", "Old", {7: "x"})
+    acc = sessions.upsert_account(db, "per_z", "New", {8: "y", 9: "z"})
+    assert (acc.name, acc.teams, acc.disabled) == ("New", {8: "y", 9: "z"}, False)
+
+
+def test_teams_stored_as_bare_ids_still_count(db):
+    sessions.upsert_account(db, "per_y", "Yan", {})
+    db.conn.execute("""UPDATE accounts SET teams = '[99, {"id": 7}, {"id": 8, "name": "x"}, {"name": "y"}]'
+                       WHERE id = 'per_y'""")
+    key, _ = sessions.create_key(db, "per_y", "yan")
+    assert key.teams == {99: None, 7: None, 8: "x"}
