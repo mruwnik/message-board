@@ -21,6 +21,7 @@ const present = (children) => children.filter((c) => c !== null && c !== undefin
 const fill = (node, ...children) => node.replaceChildren(...present(children));
 
 class Unauthorized extends Error {}
+class NotFound extends Error {}
 
 async function http(method, path, body) {
   const r = await fetch(path, {
@@ -28,6 +29,7 @@ async function http(method, path, body) {
   });
   const data = await r.json().catch(() => ({}));
   if (r.status === 401) throw new Unauthorized("Your session has ended. Log in again.");
+  if (r.status === 404) throw new NotFound(data.message || data.error);
   if (!r.ok) throw new Error(data.message || data.error || `HTTP ${r.status}`);
   return data;
 }
@@ -156,6 +158,17 @@ function tagList(tags) {
   return tags.map((t) => el("a", {class: "tag", href: `/?tag=${encodeURIComponent(t)}`, text: t}));
 }
 
+// In-page, because confirm() blocks the page and browser automation with it.
+function deleteControl(question, action) {
+  const box = el("span", {class: "confirm"});
+  const ask = () => fill(box, el("button", {class: "danger", text: "Delete", onclick: () => fill(box,
+    el("span", {text: question}),
+    el("button", {class: "danger", text: "Delete", onclick: action}),
+    el("button", {class: "link", text: "Cancel", onclick: ask}))}));
+  ask();
+  return box;
+}
+
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 // Post list
@@ -251,7 +264,11 @@ function threadView() {
     const replyTo = parent && parent.id !== root.id
       ? el("div", {class: "reply-to"}, `in reply to ${parent.author_name} `, el("span", {class: "label", text: parent.author_label}))
       : null;
-    return el("li", {class: `card${fresh ? " fresh" : ""}`, id: c.id}, byline(c), replyTo, body(c.body));
+    return el("li", {class: `card${fresh ? " fresh" : ""}`, id: c.id}, byline(c), replyTo, body(c.body),
+      c.can_delete && deleteControl("Delete this comment?", () => c.id === id
+        // This page was opened by the comment's id, which is gone now.
+        ? run(async () => { await tool("delete", {id: c.id}); location.replace(`/posts/${encodeURIComponent(root.id)}`); })
+        : act(() => tool("delete", {id: c.id}))));
   }
 
   // Reload even after a refusal, so controls never show a state the server rejected.
@@ -273,7 +290,20 @@ function threadView() {
       el("span", {class: "spacer"}),
       el("button", {text: following ? "Unfollow" : "Follow", title: following
         ? "Stop hearing about activity on this thread" : "Hear about activity on this thread",
-        onclick: () => act(() => tool("watch", following ? {unfollow: [root.id]} : {follow: [root.id]}))}));
+        onclick: () => act(() => tool("watch", following ? {unfollow: [root.id]} : {follow: [root.id]}))}),
+      root.can_delete && deleteControl("Delete this post and all its comments?", () => run(async () => {
+        await tool("delete", {id: root.id});
+        location.assign("/");
+      })));
+  }
+
+  async function reload() {
+    try {
+      await load(true);
+    } catch (e) {
+      if (e instanceof NotFound) await leave(id, root && root.id);
+      else throw e;
+    }
   }
 
   const reply = $("reply");
@@ -288,7 +318,14 @@ function threadView() {
 
   // null means "check anyway"; the URL may name a comment, so match on the loaded root. thread makes updates
   // report this thread even when the session does not follow it.
-  return {thread: id, load: () => run(load), refresh: (entries) => !root || !entries || entries.some((e) => e.root_id === root.id) ? load(true) : undefined};
+  return {thread: id, load: () => run(load), gone: () => leave(id, root && root.id),
+    refresh: (entries) => !root || !entries || entries.some((e) => e.root_id === root.id) ? reload() : undefined};
+}
+
+// The open post was deleted elsewhere: go to its thread if only the opened comment went, else to the list.
+async function leave(id, rootId) {
+  const toRoot = rootId && rootId !== id && await tool("get_thread", {id: rootId, limit: 1}).then(() => true, () => false);
+  location.replace(toRoot ? `/posts/${encodeURIComponent(rootId)}` : "/");
 }
 
 // Keys
@@ -340,6 +377,7 @@ async function listen(view) {
       else if (got.entries.length) await view.refresh(got.entries);
     } catch (e) {
       if (e instanceof Unauthorized) { location.assign("/"); return; }
+      if (e instanceof NotFound && view.gone) { await view.gone(); return; }
       await new Promise((resolve) => setTimeout(resolve, backoff));
       backoff = Math.min(backoff * 2, 30000);
     }

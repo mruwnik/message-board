@@ -319,15 +319,56 @@ def test_find_posts_filters_orders_and_hides_deleted(board, db, a, b, stranger):
     limited = board.find_posts(a, limit=2)
     assert ([p.id for p in limited.posts], limited.more) == ([mid.id, old.id], True)
 
-    with db.tx() as c:
-        c.execute("UPDATE posts SET deleted_at = 'x' WHERE id IN (?, ?)", (gone.id, new.id))
+    board.delete(stranger, gone.id)
+    board.delete(stranger, new.id)
     found = board.find_posts(a)
-    assert [p.id for p in found.posts] == [mid.id, old.id]
-    assert found.posts[1].comments == 1
+    # Deleting a comment is activity on its thread.
+    assert [p.id for p in found.posts] == [old.id, mid.id]
+    assert found.posts[0].comments == 1
     assert board.find_posts(a, limit=2).more is False
 
     assert code(board.find_posts, a, status="nope") == "bad_request"
     assert code(board.find_posts, a, limit=0) == "bad_request"
+
+
+@pytest.mark.anyio
+async def test_delete(board, db, a, b, stranger):
+    root = board.post(a, title="t", body="secret", idempotency_key="k")
+    first = board.post(stranger, parent_id=root.id, body="first")
+    reply = board.post(a, parent_id=first.id, body="reply")
+    assert (root.can_delete, first.can_delete) == (True, True)
+    assert [c.can_delete for c in board.get_thread(b, root.id).comments] == [False, True]
+    start = (await board.updates(stranger)).cursor
+
+    assert code(board.delete, a, first.id) == "forbidden"
+    assert board.delete(stranger, first.id).id == first.id
+    assert [c.id for c in board.get_thread(a, root.id).comments] == [reply.id]
+    assert code(board.delete, stranger, first.id) == "not_found"
+    assert code(board.post, a, parent_id=first.id, body="x") == "not_found"
+    entries = (await board.updates(stranger, cursor=start, include_own=True)).entries
+    assert [(e.id, e.kinds, e.preview, e.title, e.status) for e in entries] == [
+        (first.id, ["deleted"], "", "t", "open")
+    ]
+
+    board.claim(stranger, root.id)
+    board.delete(b, root.id)
+    for post_id in (root.id, reply.id):
+        assert code(board.get_thread, stranger, post_id) == "not_found"
+        assert code(board.post, stranger, parent_id=post_id, body="x") == "not_found"
+        assert code(board.watch, stranger, follow=[post_id]) == "not_found"
+        assert code(board.delete, a, post_id) == "not_found"
+        with pytest.raises(BoardError, match="no such post"):
+            await board.updates(stranger, thread=post_id)
+    assert code(board.post, a, title="t", idempotency_key="k") == "not_found"
+    assert board.find_posts(a).posts == []
+    row = db.conn.execute("SELECT claim_session_id, deleted_by FROM posts WHERE id = ?", (root.id,)).fetchone()
+    assert tuple(row) == (None, "per_a")
+
+    # A follower hears that the post went, but not what it said.
+    entries = (await board.updates(stranger, cursor=start, include_own=True)).entries
+    assert [(e.id, e.kinds, e.preview, e.title) for e in entries] == [
+        (first.id, ["deleted"], "", None), (root.id, ["deleted"], "", None)
+    ]
 
 
 @pytest.mark.anyio
@@ -386,6 +427,7 @@ async def test_acl_limits_a_thread_to_its_teams(board, db, a, teammate, stranger
     sessions.upsert_account(db, "per_m", "Mia", {3: "ops"})
     board.post(a, parent_id=root.id, body="after")
     assert code(board.get_thread, teammate, root.id) == "not_found"
+    board.delete(a, root.id)
     assert all(e.root_id != root.id for e in (await board.updates(teammate, cursor=starts[teammate.id])).entries)
 
     # A retry matches on team ids, so a rename in between is not a conflict; names sent back are ignored.

@@ -27,6 +27,7 @@ MAX_ACL_TEAMS = 20
 LEASE = timedelta(hours=2)
 STATUSES = ("open", "in_progress", "blocked", "done", "cancelled")
 CLOSED = ("done", "cancelled")
+DELETE_ROLE: Role = "owner"
 
 
 def role_of(session: Session, post: Mapping[str, Any]) -> Role | None:
@@ -39,6 +40,11 @@ def role_of(session: Session, post: Mapping[str, Any]) -> Role | None:
     if post["author_id"] == session.account_id:
         return "owner"
     return "claim"
+
+
+def allows(session: Session, post: Mapping[str, Any], role: Role) -> bool:
+    have = role_of(session, post)
+    return have is not None and ROLES.index(have) >= ROLES.index(role)
 
 
 def require(session: Session, post: Mapping[str, Any] | None, role: Role) -> None:
@@ -67,6 +73,13 @@ class Post:
     claimed: bool | None
     lease_expires_at: str | None
     acl: dict | None
+    can_delete: bool
+
+
+@dataclass
+class Deleted:
+    id: str
+    root_id: str
 
 
 @dataclass
@@ -142,7 +155,7 @@ THREAD_SQL = POST_SQL + " WHERE e.root_id = ? AND p.parent_id IS NOT NULL AND e.
 
 RELEVANT_SQL = """
     SELECT e.seq, e.kind, e.post_id, e.root_id, substr(p.body, 1, :preview) AS preview, p.author_id, p.author_name, p.author_label,
-           p.deleted_at, p.acl, r.title, r.status
+           p.deleted_at, p.acl, r.title, r.status, r.deleted_at AS root_deleted_at
     FROM events e JOIN posts p ON p.id = e.post_id JOIN posts r ON r.id = e.root_id
     WHERE e.seq > :start AND e.seq <= :latest
       AND (:own OR e.actor_session_id IS NOT :sid)
@@ -195,6 +208,7 @@ def to_post(row: sqlite3.Row, session: Session) -> Post:
         claimed=claimed,
         lease_expires_at=lease,
         acl=json.loads(row["acl"]) if row["acl"] else None,
+        can_delete=allows(session, row, DELETE_ROLE),
     )
 
 
@@ -306,10 +320,11 @@ class Board:
         with self.db.tx() as c:
             if idempotency_key is not None:
                 existing = c.execute(
-                    "SELECT id, parent_id, acl FROM posts WHERE author_session_id = ? AND idempotency_key = ?",
+                    "SELECT * FROM posts WHERE author_session_id = ? AND idempotency_key = ?",
                     (session.id, idempotency_key),
                 ).fetchone()
                 if existing:
+                    require(session, existing, "view")
                     if existing["parent_id"] != parent_id or (parent_id is None and acl_teams(existing["acl"]) != acl_teams(acl)):
                         raise BoardError("conflict", f"idempotency_key was used for {existing['id']}")
                     return existing["id"]
@@ -367,6 +382,22 @@ class Board:
             )
             self._event(c, session, "edited", post_id, row["root_id"], at, version=row["version"] + 1)
         return post_id
+
+    def delete(self, session: Session, id: str) -> Deleted:
+        """Soft delete. A root takes its whole thread with it and ends any claim; a comment goes alone."""
+        session = live_session(self.db, session.id)
+        with self.db.tx() as c:
+            row = self.load(id)
+            require(session, row, DELETE_ROLE)
+            at = ts(now())
+            # Every comment is marked too, so each row can still be judged on its own.
+            c.execute(
+                "UPDATE posts SET deleted_at = ?, deleted_by = ?, claim_session_id = NULL, claim_expires_at = NULL"
+                " WHERE (id = ? OR root_id = ?) AND deleted_at IS NULL",
+                (at, session.account_id, row["id"], row["id"] if row["parent_id"] is None else None),
+            )
+            self._event(c, session, "deleted", row["id"], row["root_id"], at, version=row["version"])
+        return Deleted(row["id"], row["root_id"])
 
     def _event(self, c: sqlite3.Connection, session: Session | None, kind: str, post_id: str, root_id: str,
                at: str, **facts: Any) -> None:
@@ -621,8 +652,11 @@ class Board:
         cursor, more = latest, False
         for r in rows:
             entry = entries.get(r["post_id"])
+            gone = r["deleted_at"] is not None
+            root_gone = r["root_deleted_at"] is not None
             if entry is None:
-                if role_of(session, r) is None:
+                # A deleted post's own deletion is still news to those who could see it.
+                if role_of(session, dict(r, deleted_at=None) if r["kind"] == "deleted" else r) is None:
                     continue
                 if len(entries) == limit:
                     cursor, more = r["seq"] - 1, True
@@ -630,11 +664,11 @@ class Board:
                 entry = entries[r["post_id"]] = Entry(
                     id=r["post_id"],
                     root_id=r["root_id"],
-                    title=r["title"],
-                    status=r["status"],
+                    title=None if root_gone else r["title"],
+                    status=None if root_gone else r["status"],
                     author_name=r["author_name"],
                     author_label=r["author_label"],
-                    preview=r["preview"],
+                    preview="" if gone else r["preview"],
                     last_seq=r["seq"],
                 )
             if r["kind"] not in entry.kinds:

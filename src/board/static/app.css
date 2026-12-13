@@ -178,6 +178,8 @@ a.tag:hover { color: var(--text); text-decoration: none; }
 .comments li.fresh { animation: fresh 2s ease-out; }
 .comments .body { margin-top: 6px; }
 .reply-to { font-size: 0.8rem; color: var(--muted); }
+.confirm { display: inline-flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 0.9rem; }
+.comments .confirm { margin-top: 8px; }
 .reply { margin-top: 8px; }
 .reply .row { margin-top: 10px; }
 

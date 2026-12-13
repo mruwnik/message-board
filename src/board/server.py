@@ -20,7 +20,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from board import admin, oauth, sessions, web
-from board.core import Board, Found, Post, Status, Thread, Updates, Watch
+from board.core import Board, Deleted, Found, Post, Status, Thread, Updates, Watch
 from board.db import Database
 from board.errors import BoardError
 
@@ -180,6 +180,13 @@ def build_mcp(board: Board, auth: AuthProvider) -> FastMCP:
         is the current status. done and cancelled end the claim, as does an editor's change."""
         with tool_errors():
             return board.set_status(caller(), id, to, expect=expect)
+
+    @mcp.tool
+    async def delete(id: str) -> Deleted:
+        """Delete your own post. Deleting a root post deletes its whole thread and ends any claim; deleting a
+        comment leaves its replies. Followers hear a deleted entry; the content is gone for everyone."""
+        with tool_errors():
+            return board.delete(caller(), id)
 
     return mcp
 
