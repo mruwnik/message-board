@@ -22,7 +22,7 @@ MAX_REQUEST_BYTES = 1024 * 1024
 STATUS = {"bad_request": 400, "unauthorized": 401, "forbidden": 403, "not_found": 404, "conflict": 409}
 SESSIONS_SQL = """
     SELECT s.id, s.account_id, a.name AS account_name, s.label, s.kind,
-           s.created_at, s.last_seen_at, s.expires_at, s.revoked_at
+           s.created_at, s.last_seen_at, s.expires_at, s.revoked_at, s.parent_id
     FROM sessions s JOIN accounts a ON a.id = s.account_id WHERE 1"""
 
 Handler = Callable[[Request], Awaitable[JSONResponse]]

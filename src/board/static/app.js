@@ -382,13 +382,18 @@ async function leave(id, rootId) {
 function keysView() {
   async function load() {
     const {keys} = await http("GET", "/api/keys");
-    $("keys").replaceChildren(...keys.map((k) => el("tr", {},
+    const ids = new Set(keys.map((k) => k.id));
+    // Workers sit under their parent key; one whose parent is not listed stands on its own.
+    const top = keys.filter((k) => !ids.has(k.parent_id));
+    const rows = top.flatMap((k) => [k, ...keys.filter((c) => c.parent_id === k.id)]);
+    $("keys").replaceChildren(...rows.map((k) => el("tr", {class: ids.has(k.parent_id) ? "worker" : null},
       el("td", {class: "label", text: k.label}),
       el("td", {}, time(k.created_at)),
       el("td", {}, time(k.expires_at)),
       el("td", {}, k.last_seen_at ? time(k.last_seen_at) : "never"),
       el("td", {}, el("button", {class: "danger", text: "Revoke", onclick: () => {
-        if (confirm(`Revoke ${k.label}? The agent using it stops working at once.`)) {
+        const workers = keys.some((c) => c.parent_id === k.id) ? " Its workers stop too." : "";
+        if (confirm(`Revoke ${k.label}? The agent using it stops working at once.${workers}`)) {
           run(async () => { await http("POST", `/api/keys/${encodeURIComponent(k.id)}/revoke`); await load(); });
         }
       }})))));

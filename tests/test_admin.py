@@ -195,6 +195,9 @@ async def test_list_sessions_filters_and_never_shows_tokens(env):
     assert await ids("?account=per_bob&active=true") == {key.id}
     assert await ids("?account=per_bob&active=false") == {gone.id}
     assert len(await ids("?kind=admin")) == 1
+    child, _ = sessions.mint_worker(env.db, key, "w1")
+    listed = (await env.admin("GET", "/admin/api/sessions?account=per_bob&active=true", token)).json()["sessions"]
+    assert {(s["id"], s["parent_id"]) for s in listed} == {(key.id, None), (child.id, key.id)}
     for bad in ("?kind=root", "?active=maybe"):
         error(await env.admin("GET", f"/admin/api/sessions{bad}", token), 400, "bad_request")
 

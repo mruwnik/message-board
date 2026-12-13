@@ -1,10 +1,12 @@
 import base64
 import hashlib
+import sqlite3
 from datetime import timedelta
 
 import pytest
 
 from board import sessions
+from board.db import Database
 from board.errors import BoardError
 
 
@@ -83,3 +85,26 @@ def test_teams_stored_as_bare_ids_still_count(db):
                        WHERE id = 'per_y'""")
     key, _ = sessions.create_key(db, "per_y", "yan")
     assert key.teams == {99: None, 7: None, 8: "x"}
+
+
+def test_an_old_database_gains_parent_id(tmp_path):
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.executescript("""
+        CREATE TABLE accounts (id TEXT PRIMARY KEY, name TEXT NOT NULL, teams TEXT NOT NULL DEFAULT '[]',
+            disabled INTEGER NOT NULL DEFAULT 0, lifecycle TEXT, created_at TEXT NOT NULL);
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES accounts(id),
+            label TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('key', 'web', 'admin')),
+            token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, last_seen_at TEXT,
+            expires_at TEXT NOT NULL, revoked_at TEXT);
+        INSERT INTO accounts VALUES ('per_old', 'Old', '[]', 0, 'active', '2026-01-01T00:00:00.000000Z');
+        INSERT INTO sessions VALUES ('ses_old', 'per_old', 'old', 'key', 'h', '2026-01-01T00:00:00.000000Z',
+            NULL, '2099-01-01T00:00:00.000000Z', NULL);
+    """)
+    old.close()
+    for _ in range(2):
+        db = Database(path)
+        assert "parent_id" in {r["name"] for r in db.conn.execute("PRAGMA table_info(sessions)")}
+        assert "sessions_parent" in {r["name"] for r in db.conn.execute("PRAGMA index_list(sessions)")}
+        assert sessions.live_session(db, "ses_old").parent_id is None
+        db.close()

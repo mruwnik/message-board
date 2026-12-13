@@ -295,8 +295,11 @@ async def test_keys(config):
         key = created.json()
         assert key["token"].startswith("bk_") and key["label"] == "agent-x"
 
+        worker = (await http.post("/api/workers", json={"name": "w1"}, headers={"Authorization": f"Bearer {key['token']}"})).json()
         listed = (await http.get("/api/keys", headers=cookie)).json()["keys"]
-        assert [(k["id"], k["label"]) for k in listed] == [(key["id"], "agent-x")]
+        assert [(k["id"], k["label"], k["parent_id"]) for k in listed] == [
+            (key["id"], "agent-x", None), (worker["session_id"], "w1", key["id"])
+        ]
         assert "token" not in listed[0]
 
         async with Client(f"{http.base_url}/mcp", auth=key["token"]) as agent:

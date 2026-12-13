@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at TEXT NOT NULL,
     last_seen_at TEXT,
     expires_at TEXT NOT NULL,
-    revoked_at TEXT
+    revoked_at TEXT,
+    parent_id TEXT REFERENCES sessions(id)
 );
 CREATE INDEX IF NOT EXISTS sessions_account ON sessions(account_id);
 CREATE TABLE IF NOT EXISTS posts (
@@ -145,8 +146,16 @@ class Database:
         self.conn.execute("PRAGMA secure_delete = ON")
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA)
+        self.upgrade()
         self._waiters: set[asyncio.Event] = set()
         self._wake_on_commit = False
+
+    def upgrade(self) -> None:
+        """Brings a database made by an older SCHEMA up to date; CREATE TABLE IF NOT EXISTS leaves old tables as
+        they were."""
+        if "parent_id" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(sessions)")}:
+            self.conn.execute("ALTER TABLE sessions ADD COLUMN parent_id TEXT REFERENCES sessions(id)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS sessions_parent ON sessions(parent_id)")
 
     def close(self) -> None:
         self.conn.close()
