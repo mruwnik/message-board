@@ -219,13 +219,14 @@ def clean_tags(tags: list[str]) -> list[str]:
 
 
 def check_acl(session: Session, acl: Any) -> str:
-    if not (isinstance(acl, dict) and acl.keys() == {"teams"} and isinstance(teams := acl["teams"], list)
+    if not (isinstance(acl, dict) and acl.keys() - {"names"} == {"teams"} and isinstance(teams := acl["teams"], list)
             and 0 < len(teams) <= MAX_ACL_TEAMS and all(type(t) is int for t in teams)):
         raise BoardError("bad_request", f'acl must be {{"teams": [team ids]}} with 1 to {MAX_ACL_TEAMS} ids')
     if not set(teams) <= session.teams.keys():
         raise BoardError("forbidden", "acl may only name your own teams")
     ids = sorted(set(teams))
-    # Names are the author's at post time, so readers outside admin can tell who the thread is for.
+    # Names are the author's at post time, so readers outside admin can tell who the thread is for. Names sent
+    # in are ignored, so a thread's acl can be copied into a new post.
     return json.dumps({"teams": ids, "names": [session.teams[i] for i in ids]})
 
 

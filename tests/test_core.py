@@ -387,3 +387,9 @@ async def test_acl_limits_a_thread_to_its_teams(board, db, a, teammate, stranger
     board.post(a, parent_id=root.id, body="after")
     assert code(board.get_thread, teammate, root.id) == "not_found"
     assert all(e.root_id != root.id for e in (await board.updates(teammate, cursor=starts[teammate.id])).entries)
+
+    # A retry matches on team ids, so a rename in between is not a conflict; names sent back are ignored.
+    first = board.post(a, title="again", idempotency_key="h", acl={"teams": [1]})
+    sessions.upsert_account(db, "per_a", "Alice", {1: "kernel", 4: None})
+    assert board.post(a, title="again", idempotency_key="h", acl=first.acl).id == first.id
+    assert board.post(a, title="t", acl={"teams": [4, 1]}).acl == {"teams": [1, 4], "names": ["kernel", None]}

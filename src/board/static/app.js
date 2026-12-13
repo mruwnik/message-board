@@ -147,9 +147,9 @@ function claimBadge(p) {
 
 function teamBadge(p) {
   if (!p.acl) return null;
-  // Posts from before names were saved carry only ids.
-  const names = p.acl.names || p.acl.teams.map((t) => `team ${t}`);
-  return el("span", {class: "badge team", title: "Only these teams can see this thread", text: `${names.join(", ")} only`});
+  // Posts from before names were saved carry no names; a team admin gave no name has null.
+  const names = p.acl.teams.map((t, i) => p.acl.names?.[i] || `team ${t}`).join(", ");
+  return el("span", {class: "badge team", title: `Only ${names} can see this thread`, text: `${names} only`});
 }
 
 function tagList(tags) {

@@ -79,6 +79,7 @@ def test_upsert_account_refreshes_name_and_teams(db):
 
 def test_teams_stored_as_bare_ids_still_count(db):
     sessions.upsert_account(db, "per_y", "Yan", {})
-    db.conn.execute("UPDATE accounts SET teams = '[99]' WHERE id = 'per_y'")
+    db.conn.execute("""UPDATE accounts SET teams = '[99, {"id": 7}, {"id": 8, "name": "x"}, {"name": "y"}]'
+                       WHERE id = 'per_y'""")
     key, _ = sessions.create_key(db, "per_y", "yan")
-    assert key.teams == {99: "99"}
+    assert key.teams == {99: None, 7: None, 8: "x"}

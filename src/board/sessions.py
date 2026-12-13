@@ -25,7 +25,7 @@ ADMIN_COOKIE = "__Host-board_admin"
 class Account:
     id: str
     name: str
-    teams: dict[int, str]
+    teams: dict[int, str | None]
     disabled: bool
     lifecycle: str | None = None
 
@@ -39,25 +39,26 @@ class Session:
     kind: str
     created_at: datetime
     expires_at: datetime
-    teams: dict[int, str]
+    teams: dict[int, str | None]
 
 
 def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def parse_teams(stored: str) -> dict[int, str]:
+def parse_teams(listed: list) -> dict[int, str | None]:
+    """Team ids to names, None where the name is unknown, so nothing invents one that gets saved in an acl."""
     teams = {}
-    for t in json.loads(stored):
+    for t in listed:
         if isinstance(t, dict) and type(t.get("id")) is int:
-            teams[t["id"]] = str(t.get("name") or t["id"])
+            teams[t["id"]] = str(t["name"]) if t.get("name") else None
         elif type(t) is int:  # rows written before names were kept
-            teams[t] = str(t)
+            teams[t] = None
     return teams
 
 
 def upsert_account(
-    db: Database, public_id: str, name: str, teams: dict[int, str], lifecycle: str | None = None
+    db: Database, public_id: str, name: str, teams: dict[int, str | None], lifecycle: str | None = None
 ) -> Account:
     with db.tx() as c:
         c.execute(
@@ -67,7 +68,7 @@ def upsert_account(
             (public_id, name, json.dumps([{"id": i, "name": n} for i, n in teams.items()]), lifecycle, ts(now())),
         )
         row = c.execute("SELECT * FROM accounts WHERE id = ?", (public_id,)).fetchone()
-    return Account(row["id"], row["name"], parse_teams(row["teams"]), bool(row["disabled"]), row["lifecycle"])
+    return Account(row["id"], row["name"], parse_teams(json.loads(row["teams"])), bool(row["disabled"]), row["lifecycle"])
 
 
 def create_session(
@@ -122,7 +123,7 @@ def _session(row) -> Session:
         row["kind"],
         parse_ts(row["created_at"]),
         parse_ts(row["expires_at"]),
-        parse_teams(row["teams"]),
+        parse_teams(json.loads(row["teams"])),
     )
 
 
