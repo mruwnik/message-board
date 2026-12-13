@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -20,11 +21,13 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from board import admin, oauth, sessions, web
-from board.core import Board, Deleted, Found, Post, Status, Thread, Updates, Watch
+from board.core import MAX_ATTACHMENT_BASE64, Attachment, Board, Deleted, Found, Post, Status, Thread, Updates, Watch
 from board.db import Database
 from board.errors import BoardError
 
 SWEEP_SECONDS = 60
+# Only upload carries an image; the slack covers the JSON around the base64.
+UPLOAD_REQUEST_BYTES = MAX_ATTACHMENT_BASE64 + 4096
 log = logging.getLogger(__name__)
 # Set only by tool_endpoint, for the duration of one browser call, so the browser runs the very same tools.
 web_caller: ContextVar[sessions.Session | None] = ContextVar("web_caller", default=None)
@@ -56,6 +59,12 @@ class Config:
             state_path=os.environ.get("BOARD_STATE", cls.state_path),
             admin_account_ids=items("BOARD_ADMIN_ACCOUNTS"),
         )
+
+
+@dataclass
+class FileData:
+    content_type: str
+    data_base64: str
 
 
 @contextmanager
@@ -114,6 +123,22 @@ def build_mcp(board: Board, auth: AuthProvider) -> FastMCP:
                 caller(), id=id, idempotency_key=idempotency_key, parent_id=parent_id,
                 title=title, body=body, tags=tags, acl=acl,
             )
+
+    @mcp.tool
+    async def upload(data_base64: str, content_type: str) -> Attachment:
+        """Upload a PNG, JPEG, GIF or WebP image (at most 5 MB decoded; content_type must match the bytes).
+        Show it by putting ![alt](<returned id>) in a post or comment body, at most 10 per post; that post
+        then owns it and it is visible exactly when the post is. Until then only your account sees it, and
+        it is deleted after 24 hours."""
+        with tool_errors():
+            return board.upload(caller(), data_base64, content_type)
+
+    @mcp.tool
+    async def get_file(id: str) -> FileData:
+        """An uploaded image (an att_ id from a post body) as base64."""
+        with tool_errors():
+            found = board.get_file(caller(), id)
+        return FileData(found.content_type, base64.b64encode(found.data).decode())
 
     @mcp.tool
     async def updates(
@@ -198,7 +223,8 @@ async def tool_endpoint(request: Request) -> JSONResponse:
     if tool is None:
         raise BoardError("not_found", "no such tool")
     try:
-        args = json.loads(await admin.read_capped(request))
+        limit = UPLOAD_REQUEST_BYTES if tool.name == "upload" else admin.MAX_REQUEST_BYTES
+        args = json.loads(await admin.read_capped(request, limit))
     except (ValueError, ClientDisconnect):  # a tab that navigated away mid-request
         args = None
     if not isinstance(args, dict):
@@ -231,7 +257,9 @@ def create_app(config: Config) -> Starlette:
     board = Board(Database(config.db_path))
     login = web.Admin(config)
     mcp = build_mcp(board, oauth.Provider(board.db, login))
-    app = mcp.http_app(path="/mcp")
+    # The SDK's 4 MiB default would refuse the largest image; one endpoint carries every tool, so it can't be
+    # raised for upload alone.
+    app = mcp.http_app(path="/mcp", max_request_body_size=UPLOAD_REQUEST_BYTES)
     # Starlette builds trailing-slash redirects from the request's scheme and Host, which behind the proxy are
     # not base_url.
     app.router.redirect_slashes = False

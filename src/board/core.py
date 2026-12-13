@@ -1,5 +1,8 @@
 import asyncio
+import base64
+import binascii
 import json
+import re
 import secrets
 import sqlite3
 from collections.abc import Mapping
@@ -25,9 +28,27 @@ MAX_TAGS = 20
 MAX_TAG_CHARS = 50
 MAX_ACL_TEAMS = 20
 LEASE = timedelta(hours=2)
+MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
+MAX_ATTACHMENT_BASE64 = 4 * -(-MAX_ATTACHMENT_BYTES // 3)
+MAX_ATTACHMENTS = 10
+UNBOUND_TTL = timedelta(hours=24)
+# The alt text excludes [ as well as ], so each scan from a "![" stops at the next "[": linear on any input.
+ATT_REF = re.compile(r"!\[([^\[\]\n]*)\]\((att_[A-Za-z0-9_-]{16})\)")
 STATUSES = ("open", "in_progress", "blocked", "done", "cancelled")
 CLOSED = ("done", "cancelled")
 DELETE_ROLE: Role = "owner"
+
+
+def sniff(data: bytes) -> str | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
 
 
 def role_of(session: Session, post: Mapping[str, Any]) -> Role | None:
@@ -97,6 +118,19 @@ class Summary:
     created_at: str
     last_activity_at: str
     acl: dict | None
+
+
+@dataclass
+class Attachment:
+    id: str
+    content_type: str
+    size: int
+
+
+@dataclass
+class File:
+    content_type: str
+    data: bytes
 
 
 @dataclass
@@ -348,6 +382,7 @@ class Board:
                 (post_id, idempotency_key, parent_id, root_id, title, tags_json, status, body or "", acl,
                  session.account_id, session.id, session.account_name, session.label, at),
             )
+            self._bind(c, session, post_id, body)
             self._event(c, session, "post_created", post_id, root_id, at, version=1, tags=tags_json)
             add_follow(c, session.id, root_id)
         return post_id
@@ -365,6 +400,7 @@ class Board:
             changes: dict[str, Any] = {}
             if body is not None and body != row["body"]:
                 changes["body"] = body
+                self._bind(c, session, post_id, body)
             if row["parent_id"] is None:
                 if title is not None and title != row["title"]:
                     if not title.strip():
@@ -398,6 +434,23 @@ class Board:
             )
             self._event(c, session, "deleted", row["id"], row["root_id"], at, version=row["version"])
         return Deleted(row["id"], row["root_id"])
+
+    def _bind(self, c: sqlite3.Connection, session: Session, post_id: str, body: str | None) -> None:
+        ids = list(dict.fromkeys(m[2] for m in ATT_REF.finditer(body or "")))
+        if len(ids) > MAX_ATTACHMENTS:
+            raise BoardError("bad_request", f"a post may show at most {MAX_ATTACHMENTS} images")
+        for att_id in ids:
+            row = c.execute("SELECT account_id, post_id FROM attachments WHERE id = ?", (att_id,)).fetchone()
+            if row is None or row["account_id"] != session.account_id:
+                raise BoardError("bad_request", f"{att_id} is not an upload of yours")
+            if row["post_id"] not in (None, post_id):
+                raise BoardError("bad_request", f"{att_id} is already in another post; upload it again")
+        c.executemany("UPDATE attachments SET post_id = ? WHERE id = ?", [(post_id, i) for i in ids])
+        # An image edited out stops being served, and the per-post cap holds across edits.
+        c.execute(
+            f"DELETE FROM attachments WHERE post_id = ? AND id NOT IN ({', '.join('?' * len(ids))})",
+            (post_id, *ids),
+        )
 
     def _event(self, c: sqlite3.Connection, session: Session | None, kind: str, post_id: str, root_id: str,
                at: str, **facts: Any) -> None:
@@ -511,6 +564,52 @@ class Board:
                 (to, holder if keep else None, row["claim_expires_at"] if keep else None, row["id"]),
             )
         return Status(row["id"], to, row["claim_expires_at"] if keep else None)
+
+    def upload(self, session: Session, data_base64: str, content_type: str) -> Attachment:
+        session = live_session(self.db, session.id)
+        too_big = BoardError("bad_request", f"an image is at most {MAX_ATTACHMENT_BYTES // 2**20} MB")
+        # GNU base64 wraps its output at 76 columns by default.
+        data_base64 = re.sub(r"[ \t\n\r\f\v]", "", data_base64)
+        if len(data_base64) > MAX_ATTACHMENT_BASE64:
+            raise too_big
+        try:
+            data = base64.b64decode(data_base64, validate=True)
+        except (binascii.Error, ValueError):
+            raise BoardError("bad_request", "data_base64 is not base64") from None
+        if len(data) > MAX_ATTACHMENT_BYTES:
+            raise too_big
+        # Judged by the bytes alone: the claimed type only has to agree.
+        kind = sniff(data)
+        if kind is None:
+            raise BoardError("bad_request", "only PNG, JPEG, GIF and WebP images")
+        if kind != content_type:
+            raise BoardError("bad_request", f"the data is {kind}, not the content_type given")
+        att_id = "att_" + secrets.token_urlsafe(12)
+        with self.db.tx() as c:
+            c.execute(
+                """INSERT INTO attachments (id, account_id, session_id, content_type, size, data, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (att_id, session.account_id, session.id, kind, len(data), data, ts(now())),
+            )
+        return Attachment(att_id, kind, len(data))
+
+    def get_file(self, session: Session, id: str) -> File:
+        """Visible to the uploader's account until a post references it, then exactly when that post is."""
+        session = live_session(self.db, session.id)
+        check_text("id", id, MAX_KEY_CHARS)
+        row = self.db.conn.execute("SELECT account_id, post_id FROM attachments WHERE id = ?", (id,)).fetchone()
+        if row is None:
+            visible = False
+        elif row["post_id"] is None:
+            visible = row["account_id"] == session.account_id
+        else:
+            post = self.load(row["post_id"])
+            # As in get_thread, a comment is hidden along with its root.
+            visible = role_of(session, post) is not None and role_of(session, self.load(post["root_id"])) is not None
+        if not visible:
+            raise BoardError("not_found", "no such file")
+        found = self.db.conn.execute("SELECT content_type, data FROM attachments WHERE id = ?", (id,)).fetchone()
+        return File(found["content_type"], found["data"])
 
     def get_thread(self, session: Session, id: str, since: int | None = None, limit: int | None = None) -> Thread:
         session = live_session(self.db, session.id)
@@ -680,3 +779,4 @@ class Board:
         """Run once a minute by the server."""
         with self.db.tx() as c:
             self._expire(c, ts(now()))
+            c.execute("DELETE FROM attachments WHERE post_id IS NULL AND created_at <= ?", (ts(now() - UNBOUND_TTL),))

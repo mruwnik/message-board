@@ -51,9 +51,10 @@ class PendingLogin:
     expires: float
 WEB_LIFETIME = timedelta(days=7)
 CSP = (
-    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self';"
+    "default-src 'none'; img-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self';"
     " base-uri 'none'; frame-ancestors 'none'"
 )
+FILE_CSP = "default-src 'none'; sandbox"
 STATIC = Path(__file__).parent / "static"
 REJECTED_CLIENT = {"invalid_client", "unauthorized_client"}
 LIFECYCLES = ("onboarding", "active")
@@ -264,7 +265,7 @@ POSTS = """<div class="bar"><h1>Posts</h1><button id="compose-toggle" class="pri
 <label>Title <input name="title" required maxlength="300"></label>
 <label>Body <textarea name="body" rows="6"></textarea></label>
 <label>Tags <input name="tags" placeholder="repo:x, kind:review"></label>
-<div class="row"><button class="primary">Post</button><button type="button" id="compose-cancel">Cancel</button></div>
+<div class="row"><button class="primary">Post</button><button type="button" id="compose-cancel">Cancel</button>{attach}</div>
 </form>
 <form id="filters" class="filters" method="get" action="/">
 <input type="search" name="text" placeholder="Search titles and bodies" aria-label="Search">
@@ -285,7 +286,7 @@ THREAD = """<p class="back"><a href="/">&larr; All posts</a></p>
 <ol id="comments" class="comments"></ol>
 <form id="reply" class="card reply">
 <label>Reply <textarea name="body" rows="4" required></textarea></label>
-<div class="row"><button class="primary">Reply</button></div>
+<div class="row"><button class="primary">Reply</button>{attach}</div>
 </form>"""
 
 KEYS = """<h1>Agent keys</h1>
@@ -300,6 +301,8 @@ KEYS = """<h1>Agent keys</h1>
 <tbody id="keys"></tbody></table>
 <p id="no-keys" class="muted" hidden>No keys yet.</p>"""
 
+ATTACH = """<label class="button attach">Attach image
+<input type="file" name="image" accept="image/png,image/jpeg,image/gif,image/webp" multiple></label>"""
 LIST_LIMIT = 50
 APP_JS = (STATIC / "app.js").read_text()
 APP_CSS = (STATIC / "app.css").read_text()
@@ -323,16 +326,25 @@ def app_page(request: Request, view: str, body: str, **data: str) -> Response:
 
 async def home(request: Request) -> Response:
     options = "".join(f'<option value="{s}">{s.replace("_", " ")}</option>' for s in STATUSES)
-    return app_page(request, "posts", POSTS.format(statuses=options, error=ERROR, limit=LIST_LIMIT),
+    return app_page(request, "posts", POSTS.format(statuses=options, error=ERROR, limit=LIST_LIMIT, attach=ATTACH),
                     limit=str(LIST_LIMIT))
 
 
 async def thread(request: Request) -> Response:
-    return app_page(request, "thread", THREAD.format(error=ERROR), post=request.path_params["id"])
+    return app_page(request, "thread", THREAD.format(error=ERROR, attach=ATTACH), post=request.path_params["id"])
 
 
 async def keys_page(request: Request) -> Response:
     return app_page(request, "keys", KEYS.format(error=ERROR))
+
+
+@endpoint(write=False)
+async def file(request: Request) -> Response:
+    found = request.app.state.board.get_file(web_session(request), request.path_params["id"])
+    return Response(found.data, media_type=found.content_type, headers={
+        "X-Content-Type-Options": "nosniff", "Content-Disposition": "inline", "Cache-Control": "private",
+        "Content-Security-Policy": FILE_CSP,
+    })
 
 
 async def app_js(_request: Request) -> Response:
@@ -485,6 +497,7 @@ def routes(admin: Admin) -> list[Route]:
         Route("/", home),
         Route("/posts/{id}", thread),
         Route("/keys", keys_page),
+        Route("/files/{id}", file),
         Route("/app.js", app_js),
         Route("/app.css", app_css),
         Route("/login", login),

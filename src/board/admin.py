@@ -28,14 +28,14 @@ SESSIONS_SQL = """
 Handler = Callable[[Request], Awaitable[JSONResponse]]
 
 
-async def read_capped(request: Request) -> bytes:
-    too_large = BoardError("bad_request", f"request body is over {MAX_REQUEST_BYTES} bytes")
-    if int(request.headers.get("content-length") or 0) > MAX_REQUEST_BYTES:
+async def read_capped(request: Request, limit: int = MAX_REQUEST_BYTES) -> bytes:
+    too_large = BoardError("bad_request", f"request body is over {limit} bytes")
+    if int(request.headers.get("content-length") or 0) > limit:
         raise too_large
     body = bytearray()
     async for chunk in request.stream():
         body += chunk
-        if len(body) > MAX_REQUEST_BYTES:
+        if len(body) > limit:
             raise too_large
     return bytes(body)
 
