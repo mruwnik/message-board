@@ -1,6 +1,6 @@
 from typing import Literal
 
-Code = Literal["not_found", "forbidden", "conflict", "bad_request", "unauthorized"]
+Code = Literal["not_found", "forbidden", "conflict", "bad_request", "unauthorized", "replaced"]
 
 
 class BoardError(Exception):

@@ -78,6 +78,40 @@ async def test_who_may_mint(env):
     env.error(await mint(env, key, "taken"), 409, "conflict")
 
 
+async def self_check(env, token):
+    return await env.call("GET", "/api/workers/self", headers=bearer(token), origin=None)
+
+
+@pytest.mark.anyio
+async def test_self_check_tells_a_rotation_from_a_lost_session(env):
+    parent, key = env.session("per_bob", kind="key", label="laptop")
+    old = (await mint(env, key)).json()
+    new = (await mint(env, key)).json()
+    response = await self_check(env, new["token"])
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {"name": "w1", "session_id": new["session_id"], "expires_at": new["expires_at"]}
+    env.error(await self_check(env, old["token"]), 401, "replaced")
+    assert "another process minted this worker name" in (await self_check(env, old["token"])).json()["message"]
+    newest = (await mint(env, key)).json()
+    env.error(await self_check(env, new["token"]), 401, "replaced")
+    env.error(await self_check(env, old["token"]), 401, "replaced")
+
+    env.error(await self_check(env, key), 403, "forbidden")
+    _, web = env.session("per_bob")
+    env.error(await self_check(env, web), 403, "forbidden")
+    for token in ("bk_nonsense", ""):
+        env.error(await self_check(env, token), 401, "unauthorized")
+
+    other = (await mint(env, key, "w2")).json()
+    sessions.revoke(env.db, other["session_id"])
+    env.error(await self_check(env, other["token"]), 401, "unauthorized")
+
+    sessions.revoke(env.db, parent.id)
+    for token in (newest["token"], new["token"]):
+        env.error(await self_check(env, token), 401, "unauthorized")
+
+
 @pytest.mark.anyio
 async def test_live_children_are_capped(env, monkeypatch):
     monkeypatch.setattr(sessions, "MAX_WORKERS", 2)

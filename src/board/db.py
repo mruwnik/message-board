@@ -27,6 +27,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     parent_id TEXT REFERENCES sessions(id)
 );
 CREATE INDEX IF NOT EXISTS sessions_account ON sessions(account_id);
+CREATE TABLE IF NOT EXISTS replaced_tokens (
+    token_hash TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id)
+);
 CREATE TABLE IF NOT EXISTS posts (
     id TEXT PRIMARY KEY,
     idempotency_key TEXT,

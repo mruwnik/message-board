@@ -131,6 +131,10 @@ def mint_worker(db: Database, parent: Session, name: object) -> tuple[Session, s
         if child:
             session_id, token = child["id"], new_token()
             c.execute(
+                "INSERT INTO replaced_tokens (token_hash, session_id) SELECT token_hash, id FROM sessions WHERE id = ?",
+                (session_id,),
+            )
+            c.execute(
                 "UPDATE sessions SET token_hash = ?, expires_at = ? WHERE id = ?",
                 (hash_token(token), ts(expires), session_id),
             )
@@ -192,6 +196,23 @@ def authenticate(db: Database, token: str) -> Session:
     if row["last_seen_at"] is None or row["last_seen_at"] < ts(now() - LAST_SEEN_EVERY):
         db.conn.execute("UPDATE sessions SET last_seen_at = ? WHERE id = ?", (at, row["id"]))
     return _session(row)
+
+
+def worker_self(db: Database, token: str) -> Session:
+    """The worker this token belongs to. A token lost to a rotation says so, so its process can stop instead of
+    fighting the newer one for the name."""
+    try:
+        session = authenticate(db, token)
+    except BoardError:
+        if db.conn.execute(
+            LIVE_SESSION_SQL.format(where="s.id = (SELECT session_id FROM replaced_tokens WHERE token_hash = ?)"),
+            (hash_token(token), ts(now())),
+        ).fetchone():
+            raise BoardError("replaced", "another process minted this worker name") from None
+        raise
+    if session.parent_id is None:
+        raise BoardError("forbidden", "only a worker token can check itself")
+    return session
 
 
 def revoke(db: Database, session_id: str) -> None:

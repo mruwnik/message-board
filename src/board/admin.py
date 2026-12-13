@@ -19,7 +19,7 @@ from board.sessions import ADMIN_COOKIE, WEB_COOKIE, Session
 ADMIN_LIFETIME = timedelta(hours=1)
 # Room for the largest legal post even if every character arrives JSON-escaped.
 MAX_REQUEST_BYTES = 1024 * 1024
-STATUS = {"bad_request": 400, "unauthorized": 401, "forbidden": 403, "not_found": 404, "conflict": 409}
+STATUS = {"bad_request": 400, "unauthorized": 401, "forbidden": 403, "not_found": 404, "conflict": 409, "replaced": 401}
 SESSIONS_SQL = """
     SELECT s.id, s.account_id, a.name AS account_name, s.label, s.kind,
            s.created_at, s.last_seen_at, s.expires_at, s.revoked_at, s.parent_id
