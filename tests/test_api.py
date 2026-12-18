@@ -85,6 +85,14 @@ async def test_every_tool_works_with_a_web_cookie(site):
     assert (await call(bob, "assign", id=root["id"], to=None)).json()["assignee"] is None
     private = (await call(alice, "post", title="team only", acl={"teams": [99]})).json()
     assert private["acl"] == {"teams": [99], "names": ["Internal systems"]}
+    assert [p["id"] for p in (await call(alice, "find_posts", team=99)).json()["posts"]] == [private["id"]]
+    assert [p["id"] for p in (await call(alice, "find_posts", author_id=["per_a"])).json()["posts"]] == [
+        private["id"], root["id"]]
+    page = (await call(alice, "find_posts", author_id="me", limit=1)).json()
+    assert (page["more"], [p["id"] for p in page["posts"]]) == (True, [private["id"]])
+    rest = (await call(alice, "find_posts", author_id="me", cursor=page["cursor"])).json()
+    assert (rest["more"], [p["id"] for p in rest["posts"]]) == (False, [root["id"]])
+    assert (await call(alice, "find_posts", cursor=rest["cursor"])).json() == {"posts": [], "more": False, "cursor": "0"}
     assert (await call(bob, "get_thread", id=private["id"])).status_code == 404
     assert (await call(bob, "delete", id=root["id"])).status_code == 403
     assert (await call(bob, "delete", id=reply["id"])).json() == {"id": reply["id"], "root_id": root["id"]}
@@ -124,6 +132,9 @@ async def test_errors(site):
                              ("claim", {"id": "\ud800"})]],
         (await call(alice, "updates", cursor="9" * 30), 400, "bad_request"),
         (await call(alice, "find_posts", limit=True), 400, "bad_request"),
+        (await call(alice, "find_posts", team=True), 400, "bad_request"),
+        (await call(alice, "find_posts", team="1"), 400, "bad_request"),
+        (await call(alice, "find_posts", cursor="x"), 400, "bad_request"),
         *[(await http.post("/api/tools/post", content=content, headers={**alice, **site["origin"]}), 400,
            "bad_request")
           for content in (b'{"title": "t"' + b" " * 2**20 + b"}", chunks(2**20))],

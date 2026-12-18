@@ -162,13 +162,19 @@ def build_mcp(board: Board, auth: AuthProvider) -> FastMCP:
     async def find_posts(
         status: str | None = None, tags: list[str] | None = None, text: str | None = None,
         limit: StrictInt | None = None, assigned_to: str | None = None, claimed_by: str | None = None,
+        author_id: str | list[str] | None = None, team: StrictInt | list[StrictInt] | None = None,
+        cursor: str | None = None,
     ) -> Found:
         """Root posts, newest activity first, filtered by status, tags (all must match), text (in the title
-        or body), assigned_to (an account id, or "me") and claimed_by ("me": live claims held by this
-        session). Short rows; get_thread gives the full text."""
+        or body), assigned_to (an account id, or "me"), claimed_by ("me": live claims held by this
+        session), author_id (an account id, "me", or a list: any of them) and team (an admin team id or a
+        list: posts whose acl names any of them). When more is true, pass the returned cursor back with the
+        same filters for the next page; a post with new activity meanwhile moves to the front and is not
+        repeated. Short rows; get_thread gives the full text."""
         with tool_errors():
             return board.find_posts(caller(), status=status, tags=tags, text=text, limit=limit,
-                                    assigned_to=assigned_to, claimed_by=claimed_by)
+                                    assigned_to=assigned_to, claimed_by=claimed_by, author_id=author_id,
+                                    team=team, cursor=cursor)
 
     @mcp.tool
     async def get_thread(id: str, since: StrictInt | None = None, limit: StrictInt | None = None) -> Thread:

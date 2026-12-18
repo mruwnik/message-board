@@ -4,7 +4,7 @@ import time
 import pytest
 
 from board import sessions
-from board.core import THREAD_SQL, Person
+from board.core import THREAD_SQL, Found, Person
 from board.errors import BoardError
 
 
@@ -574,3 +574,62 @@ def test_find_people(board, db, a):
     assert len(board.find_people(a, limit=50).people) == 50
     assert code(board.find_people, a, limit=51) == "bad_request"
     assert code(board.find_people, a, limit=0) == "bad_request"
+
+
+def test_find_posts_by_author(board, a, stranger, olga):
+    mine = board.post(a, title="mine")
+    sams = board.post(stranger, title="sam's")
+    olgas = board.post(olga, title="olga's")
+    board.post(stranger, parent_id=mine.id, body="a comment is not a root post")
+    assert [p.id for p in board.find_posts(a, author_id="per_s").posts] == [sams.id]
+    assert [p.id for p in board.find_posts(a, author_id="me").posts] == [mine.id]
+    assert [p.id for p in board.find_posts(a, author_id=["per_s", "per_o"]).posts] == [olgas.id, sams.id]
+    assert [p.id for p in board.find_posts(stranger, author_id=["me", "per_o"]).posts] == [olgas.id, sams.id]
+    assert board.find_posts(a, author_id="per_nobody").posts == []
+    for bad in ([], [""], "", ["x"] * 21, [1]):
+        assert code(board.find_posts, a, author_id=bad) == "bad_request"
+
+
+def test_find_posts_by_team(board, db, a, teammate, stranger):
+    core = board.post(a, title="core", acl={"teams": [1]})
+    both = board.post(teammate, title="core and ops", acl={"teams": [1, 3]})
+    ops = board.post(teammate, title="ops", acl={"teams": [3]})
+    board.post(a, title="public")
+    assert [p.id for p in board.find_posts(teammate, team=1).posts] == [both.id, core.id]
+    assert [p.id for p in board.find_posts(teammate, team=[3]).posts] == [ops.id, both.id]
+    assert [p.id for p in board.find_posts(teammate, team=[1, 3]).posts] == [ops.id, both.id, core.id]
+    # The filter never widens what role_of shows: a team the caller is not in finds nothing.
+    assert [p.id for p in board.find_posts(a, team=3).posts] == [both.id]
+    assert board.find_posts(stranger, team=1).posts == []
+    assert board.find_posts(teammate, team=1, author_id="per_a").posts[0].id == core.id
+    for bad in ([], True, "1", [1.5], list(range(21))):
+        assert code(board.find_posts, teammate, team=bad) == "bad_request"
+
+
+def test_find_posts_pages_with_a_cursor(board, a, stranger, teammate):
+    roots = [board.post(a, title=f"p{i}") for i in range(7)]
+    hidden = board.post(teammate, title="hidden", acl={"teams": [3]})
+    newest_first = [r.id for r in reversed(roots)]
+    seen, cursor, pages = [], None, 0
+    while True:
+        page = board.find_posts(stranger, limit=3, cursor=cursor)
+        seen += [p.id for p in page.posts]
+        pages += 1
+        if not page.more:
+            break
+        cursor = page.cursor
+    assert (seen, pages) == (newest_first, 3)
+    assert hidden.id not in seen
+
+    # Filters apply on every page, and the cursor goes past posts the caller cannot see.
+    first = board.find_posts(a, limit=2, author_id="me")
+    assert [p.id for p in first.posts] == newest_first[:2]
+    rest = board.find_posts(a, author_id="me", cursor=first.cursor)
+    assert [p.id for p in rest.posts] == newest_first[2:]
+
+    # A post that gets new activity moves to the front and is not repeated on later pages.
+    board.post(stranger, parent_id=roots[0].id, body="bump")
+    assert roots[0].id not in [p.id for p in board.find_posts(a, cursor=first.cursor).posts]
+    assert board.find_posts(a, cursor="0") == Found([], False, "0")
+    for bad in ("x", "-1", "9" * 30, ""):
+        assert code(board.find_posts, a, cursor=bad) == "bad_request"
