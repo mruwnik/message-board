@@ -5,7 +5,7 @@ import json
 import re
 import secrets
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Literal
@@ -163,6 +163,7 @@ class People:
 class Found:
     posts: list[Summary]
     more: bool
+    cursor: str
 
 
 @dataclass
@@ -235,13 +236,17 @@ RELEVANT_SQL = f"""
     ORDER BY e.seq
 """
 
+# Unique per root, so find_posts can page on it.
+LAST_SEQ = "(SELECT MAX(e.seq) FROM events e WHERE e.root_id = p.id)"
+
 FIND_SQL = f"""
     SELECT p.*, {ASSIGNEE_NAME},
            (SELECT COUNT(*) FROM posts c WHERE c.root_id = p.id AND c.parent_id IS NOT NULL
                                            AND c.deleted_at IS NULL) AS comments,
-           (SELECT e.at FROM events e WHERE e.root_id = p.id ORDER BY e.seq DESC LIMIT 1) AS last_activity_at
+           (SELECT e.at FROM events e WHERE e.root_id = p.id ORDER BY e.seq DESC LIMIT 1) AS last_activity_at,
+           {LAST_SEQ} AS last_seq
     FROM posts p WHERE p.parent_id IS NULL {{where}}
-    ORDER BY (SELECT MAX(e.seq) FROM events e WHERE e.root_id = p.id) DESC
+    ORDER BY last_seq DESC
 """
 
 
@@ -345,6 +350,17 @@ def check_seq(seq: int) -> int:
     if not 0 <= seq <= MAX_SEQ:
         raise BoardError("bad_request", "bad cursor")
     return seq
+
+
+def one_or_many(name: str, value: Any, kind: type, check: Callable[[Any], Any]) -> list:
+    values = value if isinstance(value, list) else [value]
+    if not 1 <= len(values) <= MAX_ACL_TEAMS or not all(type(v) is kind for v in values):
+        raise BoardError("bad_request", f"{name} must be one {kind.__name__} or a list of 1 to {MAX_ACL_TEAMS}")
+    if kind is str:
+        values = [check_text(name, v, MAX_KEY_CHARS) for v in values]
+        if not all(values):
+            raise BoardError("bad_request", f"{name} may not be empty")
+    return [check(v) for v in values]
 
 
 def parse_cursor(cursor: str) -> int:
@@ -730,10 +746,13 @@ class Board:
         limit: int | None = None,
         assigned_to: str | None = None,
         claimed_by: str | None = None,
+        author_id: str | list[str] | None = None,
+        team: int | list[int] | None = None,
+        cursor: str | None = None,
     ) -> Found:
         """Root posts, newest activity first. Every given tag must match; text is a case-insensitive substring
         of the title or body; assigned_to is an account id or "me"; claimed_by="me" keeps this session's live
-        claims."""
+        claims; author_id and team match any of the given values."""
         session = live_session(self.db, session.id)
         limit = check_limit(limit)
         where, args = [], []
@@ -753,17 +772,30 @@ class Board:
                 raise BoardError("bad_request", 'claimed_by must be "me"')
             where.append("p.claim_session_id = ? AND p.claim_expires_at > ?")
             args += [session.id, ts(now())]
+        if author_id is not None:
+            ids = one_or_many("author_id", author_id, str, lambda v: session.account_id if v == "me" else v)
+            where.append(f"p.author_id IN ({', '.join('?' * len(ids))})")
+            args += ids
+        if team is not None:
+            teams = one_or_many("team", team, int, lambda v: v)
+            where.append(f"EXISTS (SELECT 1 FROM json_each(p.acl, '$.teams') WHERE value IN ({', '.join('?' * len(teams))}))")
+            args += teams
+        if cursor is not None:
+            where.append(f"{LAST_SEQ} < ?")
+            args.append(parse_cursor(cursor))
         if text:
             pattern = like(text)
             where.append("(p.title LIKE ? ESCAPE '\\' OR p.body LIKE ? ESCAPE '\\')")
             args += [pattern, pattern]
         rows = self.db.conn.execute(FIND_SQL.format(where="".join(f" AND {w}" for w in where)), args)
         found: list[Summary] = []
+        last_seq = 0
         for r in rows:
             if role_of(session, r) is None:
                 continue
             if len(found) == limit:
-                return Found(found, True)
+                return Found(found, True, str(last_seq))
+            last_seq = r["last_seq"]
             claimed, lease = claim_state(session, r)
             found.append(Summary(
                 id=r["id"], title=r["title"], status=r["status"], tags=json.loads(r["tags"]),
@@ -772,7 +804,7 @@ class Board:
                 created_at=r["created_at"], last_activity_at=r["last_activity_at"],
                 acl=json.loads(r["acl"]) if r["acl"] else None,
             ))
-        return Found(found, False)
+        return Found(found, False, str(last_seq))
 
     def watch(
         self,
