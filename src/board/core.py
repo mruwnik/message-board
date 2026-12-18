@@ -163,8 +163,6 @@ class People:
 class Found:
     posts: list[Summary]
     more: bool
-    # The position after the last post returned ("0" when none): pass it back as find_posts(cursor=...) while
-    # more is true.
     cursor: str
 
 
@@ -238,7 +236,7 @@ RELEVANT_SQL = f"""
     ORDER BY e.seq
 """
 
-# Each event belongs to one root, so a root's newest event seq is unique: find_posts orders and pages on it.
+# Unique per root, so find_posts can page on it.
 LAST_SEQ = "(SELECT MAX(e.seq) FROM events e WHERE e.root_id = p.id)"
 
 FIND_SQL = f"""
@@ -355,7 +353,6 @@ def check_seq(seq: int) -> int:
 
 
 def one_or_many(name: str, value: Any, kind: type, check: Callable[[Any], Any]) -> list:
-    """A filter given as one value or a non-empty list of up to MAX_ACL_TEAMS values, each checked."""
     values = value if isinstance(value, list) else [value]
     if not 1 <= len(values) <= MAX_ACL_TEAMS or not all(type(v) is kind for v in values):
         raise BoardError("bad_request", f"{name} must be one {kind.__name__} or a list of 1 to {MAX_ACL_TEAMS}")
@@ -755,8 +752,7 @@ class Board:
     ) -> Found:
         """Root posts, newest activity first. Every given tag must match; text is a case-insensitive substring
         of the title or body; assigned_to is an account id or "me"; claimed_by="me" keeps this session's live
-        claims; author_id (ids or "me") and team (admin team ids named in the post's acl) match any of theirs.
-        cursor continues after the previous page; a post with activity since then has moved to the front."""
+        claims; author_id and team match any of the given values."""
         session = live_session(self.db, session.id)
         limit = check_limit(limit)
         where, args = [], []

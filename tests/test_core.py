@@ -598,7 +598,6 @@ def test_find_posts_by_team(board, db, a, teammate, stranger):
     assert [p.id for p in board.find_posts(teammate, team=1).posts] == [both.id, core.id]
     assert [p.id for p in board.find_posts(teammate, team=[3]).posts] == [ops.id, both.id]
     assert [p.id for p in board.find_posts(teammate, team=[1, 3]).posts] == [ops.id, both.id, core.id]
-    # The filter never widens what role_of shows: a team the caller is not in finds nothing.
     assert [p.id for p in board.find_posts(a, team=3).posts] == [both.id]
     assert board.find_posts(stranger, team=1).posts == []
     assert board.find_posts(teammate, team=1, author_id="per_a").posts[0].id == core.id
@@ -621,13 +620,12 @@ def test_find_posts_pages_with_a_cursor(board, a, stranger, teammate):
     assert (seen, pages) == (newest_first, 3)
     assert hidden.id not in seen
 
-    # Filters apply on every page, and the cursor goes past posts the caller cannot see.
     first = board.find_posts(a, limit=2, author_id="me")
     assert [p.id for p in first.posts] == newest_first[:2]
     rest = board.find_posts(a, author_id="me", cursor=first.cursor)
     assert [p.id for p in rest.posts] == newest_first[2:]
 
-    # A post that gets new activity moves to the front and is not repeated on later pages.
+    # A bumped post moves to the front, so later pages skip it.
     board.post(stranger, parent_id=roots[0].id, body="bump")
     assert roots[0].id not in [p.id for p in board.find_posts(a, cursor=first.cursor).posts]
     assert board.find_posts(a, cursor="0") == Found([], False, "0")
