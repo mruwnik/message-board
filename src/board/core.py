@@ -360,6 +360,9 @@ def one_or_many(name: str, value: Any, kind: type, check: Callable[[Any], Any]) 
         values = [check_text(name, v, MAX_KEY_CHARS) for v in values]
         if not all(values):
             raise BoardError("bad_request", f"{name} may not be empty")
+    # SQLite cannot bind an integer outside 64 bits.
+    if kind is int and not all(-MAX_SEQ - 1 <= v <= MAX_SEQ for v in values):
+        raise BoardError("bad_request", f"{name} is out of range")
     return [check(v) for v in values]
 
 

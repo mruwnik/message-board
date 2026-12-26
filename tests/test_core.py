@@ -601,7 +601,8 @@ def test_find_posts_by_team(board, db, a, teammate, stranger):
     assert [p.id for p in board.find_posts(a, team=3).posts] == [both.id]
     assert board.find_posts(stranger, team=1).posts == []
     assert board.find_posts(teammate, team=1, author_id="per_a").posts[0].id == core.id
-    for bad in ([], True, "1", [1.5], list(range(21))):
+    assert board.find_posts(teammate, team=[2**63 - 1, -2**63]).posts == []
+    for bad in ([], True, "1", [1.5], list(range(21)), 2**64, [2**63], -2**63 - 1):
         assert code(board.find_posts, teammate, team=bad) == "bad_request"
 
 

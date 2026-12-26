@@ -134,6 +134,8 @@ async def test_errors(site):
         (await call(alice, "find_posts", limit=True), 400, "bad_request"),
         (await call(alice, "find_posts", team=True), 400, "bad_request"),
         (await call(alice, "find_posts", team="1"), 400, "bad_request"),
+        (await call(alice, "find_posts", team=2**64), 400, "bad_request"),
+        (await call(alice, "find_posts", team=[2**63]), 400, "bad_request"),
         (await call(alice, "find_posts", cursor="x"), 400, "bad_request"),
         *[(await http.post("/api/tools/post", content=content, headers={**alice, **site["origin"]}), 400,
            "bad_request")
