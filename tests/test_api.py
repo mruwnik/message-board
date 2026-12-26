@@ -92,7 +92,8 @@ async def test_every_tool_works_with_a_web_cookie(site):
     assert (page["more"], [p["id"] for p in page["posts"]]) == (True, [private["id"]])
     rest = (await call(alice, "find_posts", author_id="me", cursor=page["cursor"])).json()
     assert (rest["more"], [p["id"] for p in rest["posts"]]) == (False, [root["id"]])
-    assert (await call(alice, "find_posts", cursor=rest["cursor"])).json() == {"posts": [], "more": False, "cursor": "0"}
+    last = (await call(alice, "find_posts", cursor=rest["cursor"])).json()
+    assert (last["more"], last["posts"]) == (False, [])
     assert (await call(bob, "get_thread", id=private["id"])).status_code == 404
     assert (await call(bob, "delete", id=root["id"])).status_code == 403
     assert (await call(bob, "delete", id=reply["id"])).json() == {"id": reply["id"], "root_id": root["id"]}
@@ -137,6 +138,7 @@ async def test_errors(site):
         (await call(alice, "find_posts", team=2**64), 400, "bad_request"),
         (await call(alice, "find_posts", team=[2**63]), 400, "bad_request"),
         (await call(alice, "find_posts", cursor="x"), 400, "bad_request"),
+        (await call(alice, "find_posts", cursor="1"), 400, "bad_request"),
         *[(await http.post("/api/tools/post", content=content, headers={**alice, **site["origin"]}), 400,
            "bad_request")
           for content in (b'{"title": "t"' + b" " * 2**20 + b"}", chunks(2**20))],

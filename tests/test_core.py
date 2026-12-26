@@ -4,7 +4,7 @@ import time
 import pytest
 
 from board import sessions
-from board.core import THREAD_SQL, Found, Person
+from board.core import THREAD_SQL, Person
 from board.errors import BoardError
 
 
@@ -626,9 +626,28 @@ def test_find_posts_pages_with_a_cursor(board, a, stranger, teammate):
     rest = board.find_posts(a, author_id="me", cursor=first.cursor)
     assert [p.id for p in rest.posts] == newest_first[2:]
 
-    # A bumped post moves to the front, so later pages skip it.
-    board.post(stranger, parent_id=roots[0].id, body="bump")
-    assert roots[0].id not in [p.id for p in board.find_posts(a, cursor=first.cursor).posts]
-    assert board.find_posts(a, cursor="0") == Found([], False, "0")
-    for bad in ("x", "-1", "9" * 30, ""):
-        assert code(board.find_posts, a, cursor=bad) == "bad_request"
+    last = board.find_posts(a, cursor=rest.cursor)
+    assert (last.posts, last.more) == ([], False)
+    latest = board.db.latest_seq()
+    for bad in ("x", "", "0", str(latest), "-1.0", "1.", ".1", "1.1.1", "1.2", f"{latest + 1}.1", "\u0661.1",
+                "9" * 30 + ".1", "9" * 5000):
+        assert code(board.find_posts, a, cursor=bad) == "bad_request", bad
+
+
+def test_find_posts_pages_are_stable(board, a, stranger):
+    roots = [board.post(a, title=f"p{i}") for i in range(6)]
+    first = board.find_posts(a, limit=2)
+    assert [p.id for p in first.posts] == [roots[5].id, roots[4].id]
+
+    board.post(stranger, parent_id=roots[3].id, body="activity on a post of page 2")
+    board.post(stranger, parent_id=roots[5].id, body="activity on a post of page 1")
+    created = board.post(stranger, title="created between the pages")
+    board.delete(a, roots[2].id)
+
+    second = board.find_posts(a, limit=2, cursor=first.cursor)
+    assert ([p.id for p in second.posts], second.more) == ([roots[3].id, roots[1].id], True)
+    board.delete(a, roots[1].id)  # the post the cursor stands on
+    third = board.find_posts(a, limit=2, cursor=second.cursor)
+    assert ([p.id for p in third.posts], third.more) == ([roots[0].id], False)
+
+    assert [p.id for p in board.find_posts(a).posts] == [created.id, roots[5].id, roots[3].id, roots[4].id, roots[0].id]

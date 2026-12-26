@@ -236,16 +236,15 @@ RELEVANT_SQL = f"""
     ORDER BY e.seq
 """
 
-# Unique per root, so find_posts can page on it.
-LAST_SEQ = "(SELECT MAX(e.seq) FROM events e WHERE e.root_id = p.id)"
-
+# last_seq is the newest activity up to the pass's snapshot: unique per root, and null for later posts, which
+# the comparison drops.
 FIND_SQL = f"""
     SELECT p.*, {ASSIGNEE_NAME},
            (SELECT COUNT(*) FROM posts c WHERE c.root_id = p.id AND c.parent_id IS NOT NULL
                                            AND c.deleted_at IS NULL) AS comments,
            (SELECT e.at FROM events e WHERE e.root_id = p.id ORDER BY e.seq DESC LIMIT 1) AS last_activity_at,
-           {LAST_SEQ} AS last_seq
-    FROM posts p WHERE p.parent_id IS NULL {{where}}
+           (SELECT MAX(e.seq) FROM events e WHERE e.root_id = p.id AND e.seq <= ?) AS last_seq
+    FROM posts p WHERE p.parent_id IS NULL AND last_seq < ? {{where}}
     ORDER BY last_seq DESC
 """
 
@@ -370,6 +369,14 @@ def parse_cursor(cursor: str) -> int:
     if not (cursor.isascii() and cursor.isdigit() and len(cursor) <= len(str(MAX_SEQ))):
         raise BoardError("bad_request", "bad cursor")
     return check_seq(int(cursor))
+
+
+def parse_page(cursor: str, latest: int) -> tuple[int, int]:
+    """A find_posts cursor, "<snapshot>.<last_seq of the page's last post>"."""
+    match = re.fullmatch(r"([0-9]{1,19})\.([0-9]{1,19})", cursor)
+    if match is None or not (last := int(match[2])) <= (snapshot := int(match[1])) <= latest:
+        raise BoardError("bad_request", "cursor is not one find_posts returned; leave it out to start again")
+    return snapshot, last
 
 
 class Board:
@@ -755,10 +762,12 @@ class Board:
     ) -> Found:
         """Root posts, newest activity first. Every given tag must match; text is a case-insensitive substring
         of the title or body; assigned_to is an account id or "me"; claimed_by="me" keeps this session's live
-        claims; author_id and team match any of the given values."""
+        claims; author_id and team match any of the given values. Pages follow the order at the first one."""
         session = live_session(self.db, session.id)
         limit = check_limit(limit)
-        where, args = [], []
+        latest = self.db.latest_seq()
+        snapshot, before = (latest, latest + 1) if cursor is None else parse_page(cursor, latest)
+        where, args = [], [snapshot, before]
         if status is not None:
             if status not in STATUSES:
                 raise BoardError("bad_request", f"status must be one of {', '.join(STATUSES)}")
@@ -783,9 +792,6 @@ class Board:
             teams = one_or_many("team", team, int, lambda v: v)
             where.append(f"EXISTS (SELECT 1 FROM json_each(p.acl, '$.teams') WHERE value IN ({', '.join('?' * len(teams))}))")
             args += teams
-        if cursor is not None:
-            where.append(f"{LAST_SEQ} < ?")
-            args.append(parse_cursor(cursor))
         if text:
             pattern = like(text)
             where.append("(p.title LIKE ? ESCAPE '\\' OR p.body LIKE ? ESCAPE '\\')")
@@ -797,7 +803,7 @@ class Board:
             if role_of(session, r) is None:
                 continue
             if len(found) == limit:
-                return Found(found, True, str(last_seq))
+                return Found(found, True, f"{snapshot}.{last_seq}")
             last_seq = r["last_seq"]
             claimed, lease = claim_state(session, r)
             found.append(Summary(
@@ -807,7 +813,7 @@ class Board:
                 created_at=r["created_at"], last_activity_at=r["last_activity_at"],
                 acl=json.loads(r["acl"]) if r["acl"] else None,
             ))
-        return Found(found, False, str(last_seq))
+        return Found(found, False, f"{snapshot}.{last_seq}")
 
     def watch(
         self,
