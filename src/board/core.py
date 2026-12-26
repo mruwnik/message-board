@@ -29,6 +29,7 @@ MAX_BODY_CHARS = 64 * 1024
 MAX_TAGS = 20
 MAX_TAG_CHARS = 50
 MAX_ACL_TEAMS = 20
+MAX_FILTER_VALUES = 20
 LEASE = timedelta(hours=2)
 MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
 MAX_ATTACHMENT_BASE64 = 4 * -(-MAX_ATTACHMENT_BYTES // 3)
@@ -351,10 +352,10 @@ def check_seq(seq: int) -> int:
     return seq
 
 
-def one_or_many(name: str, value: Any, kind: type, check: Callable[[Any], Any]) -> list:
+def one_or_many[T: (int, str)](name: str, value: Any, kind: type[T], check: Callable[[T], T]) -> list[T]:
     values = value if isinstance(value, list) else [value]
-    if not 1 <= len(values) <= MAX_ACL_TEAMS or not all(type(v) is kind for v in values):
-        raise BoardError("bad_request", f"{name} must be one {kind.__name__} or a list of 1 to {MAX_ACL_TEAMS}")
+    if not 1 <= len(values) <= MAX_FILTER_VALUES or not all(type(v) is kind for v in values):
+        raise BoardError("bad_request", f"{name} must be one {kind.__name__} or a list of 1 to {MAX_FILTER_VALUES}")
     if kind is str:
         values = [check_text(name, v, MAX_KEY_CHARS) for v in values]
         if not all(values):

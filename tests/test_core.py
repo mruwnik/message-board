@@ -634,6 +634,17 @@ def test_find_posts_pages_with_a_cursor(board, a, stranger, teammate):
         assert code(board.find_posts, a, cursor=bad) == "bad_request", bad
 
 
+def test_find_posts_hidden_post_between_two_pages(board, a, stranger, teammate):
+    older = [board.post(a, title=f"p{i}") for i in range(2)]
+    hidden = board.post(teammate, title="hidden", acl={"teams": [3]})
+    newer = [board.post(a, title=f"q{i}") for i in range(2)]
+    first = board.find_posts(stranger, limit=2)
+    assert ([p.id for p in first.posts], first.more) == ([newer[1].id, newer[0].id], True)
+    second = board.find_posts(stranger, limit=2, cursor=first.cursor)
+    assert ([p.id for p in second.posts], second.more) == ([older[1].id, older[0].id], False)
+    assert hidden.id in [p.id for p in board.find_posts(teammate, limit=2, cursor=first.cursor).posts]
+
+
 def test_find_posts_pages_are_stable(board, a, stranger):
     roots = [board.post(a, title=f"p{i}") for i in range(6)]
     first = board.find_posts(a, limit=2)

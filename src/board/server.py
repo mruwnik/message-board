@@ -168,9 +168,9 @@ def build_mcp(board: Board, auth: AuthProvider) -> FastMCP:
         """Root posts, newest activity first, filtered by status, tags (all must match), text (in the title
         or body), assigned_to (an account id, or "me"), claimed_by ("me": live claims held by this
         session), author_id (account ids or "me") and team (team ids in the acl). While more is true, pass
-        back cursor for the next page. Pages keep the order of the first one, so new activity neither skips
-        nor repeats a post; posts created since then come when you start again without a cursor. Short rows;
-        get_thread gives the full text."""
+        back cursor with the same filters for the next page. Pages keep the order of the first one, so new
+        activity neither skips nor repeats a post; posts created since then come when you start again without
+        a cursor. Short rows; get_thread gives the full text."""
         with tool_errors():
             return board.find_posts(caller(), status=status, tags=tags, text=text, limit=limit,
                                     assigned_to=assigned_to, claimed_by=claimed_by, author_id=author_id,
