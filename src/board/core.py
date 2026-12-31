@@ -5,7 +5,7 @@ import json
 import re
 import secrets
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Literal
@@ -29,6 +29,7 @@ MAX_BODY_CHARS = 64 * 1024
 MAX_TAGS = 20
 MAX_TAG_CHARS = 50
 MAX_ACL_TEAMS = 20
+MAX_FILTER_VALUES = 20
 LEASE = timedelta(hours=2)
 MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
 MAX_ATTACHMENT_BASE64 = 4 * -(-MAX_ATTACHMENT_BYTES // 3)
@@ -163,6 +164,7 @@ class People:
 class Found:
     posts: list[Summary]
     more: bool
+    cursor: str
 
 
 @dataclass
@@ -235,13 +237,16 @@ RELEVANT_SQL = f"""
     ORDER BY e.seq
 """
 
+# last_seq is the newest activity up to the pass's snapshot: unique per root, and null for later posts, which
+# the comparison drops.
 FIND_SQL = f"""
     SELECT p.*, {ASSIGNEE_NAME},
            (SELECT COUNT(*) FROM posts c WHERE c.root_id = p.id AND c.parent_id IS NOT NULL
                                            AND c.deleted_at IS NULL) AS comments,
-           (SELECT e.at FROM events e WHERE e.root_id = p.id ORDER BY e.seq DESC LIMIT 1) AS last_activity_at
-    FROM posts p WHERE p.parent_id IS NULL {{where}}
-    ORDER BY (SELECT MAX(e.seq) FROM events e WHERE e.root_id = p.id) DESC
+           (SELECT e.at FROM events e WHERE e.root_id = p.id ORDER BY e.seq DESC LIMIT 1) AS last_activity_at,
+           (SELECT MAX(e.seq) FROM events e WHERE e.root_id = p.id AND e.seq <= ?) AS last_seq
+    FROM posts p WHERE p.parent_id IS NULL AND last_seq < ? {{where}}
+    ORDER BY last_seq DESC
 """
 
 
@@ -347,10 +352,32 @@ def check_seq(seq: int) -> int:
     return seq
 
 
+def one_or_many[T: (int, str)](name: str, value: Any, kind: type[T], check: Callable[[T], T]) -> list[T]:
+    values = value if isinstance(value, list) else [value]
+    if not 1 <= len(values) <= MAX_FILTER_VALUES or not all(type(v) is kind for v in values):
+        raise BoardError("bad_request", f"{name} must be one {kind.__name__} or a list of 1 to {MAX_FILTER_VALUES}")
+    if kind is str:
+        values = [check_text(name, v, MAX_KEY_CHARS) for v in values]
+        if not all(values):
+            raise BoardError("bad_request", f"{name} may not be empty")
+    # SQLite cannot bind an integer outside 64 bits.
+    if kind is int and not all(-MAX_SEQ - 1 <= v <= MAX_SEQ for v in values):
+        raise BoardError("bad_request", f"{name} is out of range")
+    return [check(v) for v in values]
+
+
 def parse_cursor(cursor: str) -> int:
     if not (cursor.isascii() and cursor.isdigit() and len(cursor) <= len(str(MAX_SEQ))):
         raise BoardError("bad_request", "bad cursor")
     return check_seq(int(cursor))
+
+
+def parse_page(cursor: str, latest: int) -> tuple[int, int]:
+    """A find_posts cursor, "<snapshot>.<last_seq of the page's last post>"."""
+    match = re.fullmatch(r"([0-9]{1,19})\.([0-9]{1,19})", cursor)
+    if match is None or not (last := int(match[2])) <= (snapshot := int(match[1])) <= latest:
+        raise BoardError("bad_request", "cursor is not one find_posts returned; leave it out to start again")
+    return snapshot, last
 
 
 class Board:
@@ -730,13 +757,18 @@ class Board:
         limit: int | None = None,
         assigned_to: str | None = None,
         claimed_by: str | None = None,
+        author_id: str | list[str] | None = None,
+        team: int | list[int] | None = None,
+        cursor: str | None = None,
     ) -> Found:
         """Root posts, newest activity first. Every given tag must match; text is a case-insensitive substring
         of the title or body; assigned_to is an account id or "me"; claimed_by="me" keeps this session's live
-        claims."""
+        claims; author_id and team match any of the given values. Pages follow the order at the first one."""
         session = live_session(self.db, session.id)
         limit = check_limit(limit)
-        where, args = [], []
+        latest = self.db.latest_seq()
+        snapshot, before = (latest, latest + 1) if cursor is None else parse_page(cursor, latest)
+        where, args = [], [snapshot, before]
         if status is not None:
             if status not in STATUSES:
                 raise BoardError("bad_request", f"status must be one of {', '.join(STATUSES)}")
@@ -753,17 +785,27 @@ class Board:
                 raise BoardError("bad_request", 'claimed_by must be "me"')
             where.append("p.claim_session_id = ? AND p.claim_expires_at > ?")
             args += [session.id, ts(now())]
+        if author_id is not None:
+            ids = one_or_many("author_id", author_id, str, lambda v: session.account_id if v == "me" else v)
+            where.append(f"p.author_id IN ({', '.join('?' * len(ids))})")
+            args += ids
+        if team is not None:
+            teams = one_or_many("team", team, int, lambda v: v)
+            where.append(f"EXISTS (SELECT 1 FROM json_each(p.acl, '$.teams') WHERE value IN ({', '.join('?' * len(teams))}))")
+            args += teams
         if text:
             pattern = like(text)
             where.append("(p.title LIKE ? ESCAPE '\\' OR p.body LIKE ? ESCAPE '\\')")
             args += [pattern, pattern]
         rows = self.db.conn.execute(FIND_SQL.format(where="".join(f" AND {w}" for w in where)), args)
         found: list[Summary] = []
+        last_seq = 0
         for r in rows:
             if role_of(session, r) is None:
                 continue
             if len(found) == limit:
-                return Found(found, True)
+                return Found(found, True, f"{snapshot}.{last_seq}")
+            last_seq = r["last_seq"]
             claimed, lease = claim_state(session, r)
             found.append(Summary(
                 id=r["id"], title=r["title"], status=r["status"], tags=json.loads(r["tags"]),
@@ -772,7 +814,7 @@ class Board:
                 created_at=r["created_at"], last_activity_at=r["last_activity_at"],
                 acl=json.loads(r["acl"]) if r["acl"] else None,
             ))
-        return Found(found, False)
+        return Found(found, False, f"{snapshot}.{last_seq}")
 
     def watch(
         self,
